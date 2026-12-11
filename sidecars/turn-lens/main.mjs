@@ -2,7 +2,7 @@ import { realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { isValidConversationId, PLUGIN_ROOT, uriToFsPath } from '../../lib/paths.mjs';
+import { computeTurnEditSignature, isValidConversationId, PLUGIN_ROOT, uriToFsPath } from '../../lib/paths.mjs';
 import { createSettingsStore } from '../../lib/settings.mjs';
 import { loadConversationTimeline, saveTurnReview } from '../../lib/review-store.mjs';
 import { buildLocalFallbackReview, requestByokReview } from '../../lib/ai-reviewer.mjs';
@@ -128,11 +128,28 @@ export function createTurnLensHandlers({
       }
       const workspaceRoot = resolveWorkspaceRoot(data);
       const timeline = loadConversationTimeline({ conversationId, workspaceRoot, env });
-      const targetKey = String(data.turnKey || timeline.latestTurnKey || '').trim();
-      const turn = timeline.turns.find((t) => t.turnKey === targetKey) || timeline.turns.at(-1);
+      const explicitKey = typeof data.turnKey === 'string' ? data.turnKey.trim() : '';
+      const turn = explicitKey
+        ? timeline.turns.find((t) => t.turnKey === explicitKey) || null
+        : timeline.turns.find((t) => t.turnKey === timeline.latestTurnKey) || timeline.turns.at(-1) || null;
       if (!turn) {
-        throw Object.assign(new Error('未找到可审查的对话轮次。'), { status: 404, code: 'TURN_NOT_FOUND' });
+        throw Object.assign(
+          new Error(explicitKey ? `未找到指定轮次：${explicitKey}` : '未找到可审查的对话轮次。'),
+          { status: 404, code: 'TURN_NOT_FOUND' }
+        );
       }
+
+      const isAuto = data.auto === true;
+      if (isAuto && !turn.finalizedAt) {
+        throw Object.assign(new Error('当前轮次尚未结束，跳过自动静默审查。'), { status: 409, code: 'TURN_NOT_FINALIZED' });
+      }
+      if (isAuto && turn.editConfidence === 'unconfirmed') {
+        throw Object.assign(new Error('历史未确认改动不参与自动静默审查。'), { status: 409, code: 'UNCONFIRMED_TURN' });
+      }
+
+      const expectedEditSignature = typeof data.expectedEditSignature === 'string' && data.expectedEditSignature
+        ? data.expectedEditSignature
+        : computeTurnEditSignature(turn);
 
       const inflightKey = `${conversationId}:${turn.turnKey}`;
       if (inflightReviews.has(inflightKey)) {
@@ -148,12 +165,20 @@ export function createTurnLensHandlers({
           turnKey: turn.turnKey,
           review: generated,
           source: 'byok',
+          expectedEditSignature: isAuto ? expectedEditSignature : undefined,
           env,
         });
         if (settings.syncArtifactCard) {
-          const updated = loadConversationTimeline({ conversationId, workspaceRoot, env });
-          const richTurn = updated.turns.find((t) => t.turnKey === turn.turnKey) || turn;
-          syncTurnReviewArtifact({ conversationId, turn: richTurn, allTurns: updated.turns, env });
+          try {
+            const updated = loadConversationTimeline({ conversationId, workspaceRoot, env, onlyLatest: true });
+            const richTurn = updated.turns.find((t) => t.turnKey === turn.turnKey);
+            // Only overwrite the active Artifact if this review belongs to the latest turn.
+            if (richTurn && richTurn.turnKey === updated.latestTurnKey) {
+              syncTurnReviewArtifact({ conversationId, turn: richTurn, allTurns: updated.turns, env });
+            }
+          } catch {
+            // Do not fail a saved BYOK review if Artifact sync cannot write.
+          }
         }
         return saved;
       })();

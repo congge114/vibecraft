@@ -15,9 +15,10 @@ VibeCraft 是一个面向 Google Antigravity 的开源一体化插件（零运�
      - **对话末尾零 Token 内联卡片**：通过官方 `PostInvocation` 钩子的 `metadata.user_markdown` 直接在对话流渲染精简改动解释与双轴红绿灯（`systemMessage` 留空，不占模型上下文 token），并附带一键跳转完整文档与右侧栏链接。
    - **对话页右侧栏（Aux Pane）交互面板**：按轮次切换查看每轮改了哪些文件、增删行数、白话总结与模块拆解。
    - **双轴代码平衡仪表**：实时展示本轮的「复用与封装」与「简洁与克制」评分与红黄绿健康灯。
-   - **双模 AI 审查驱动**：
-     - **默认 · 内置审查子 Agent（零 API Key）**：通过 `PostToolUse` + `Stop` 钩子自动记录本轮改动，并在有实质代码变动时自动（或手动点选）调用轻量只读子 Agent `vibecraft-reviewer` 写入白话解释与坏味道证据。
-     - **可选 · 外置模型后台静默解读（BYOK / 本地 Ollama）**：在右侧栏右上角齿轮配置 OpenAI 兼容 / Gemini / Anthropic / 本地模型接口后，完全不打断对话即可后台静默生成解释。
+   - **三种审查驱动模式（右上角齿轮随时切换）**：
+     - **默认 · 即时静态体检 + 手动点选解读（`manual`，零打扰）**：每轮结束零延迟输出静态双轴体检（免点开内联卡 + 右侧 Artifact 文档），绝不额外占用对话步骤；需要深度白话解释时点击按钮调用内置审查子 Agent（零 API Key）。
+     - **可选 · 内置审查子 Agent 自动模式（`auto-agent`，零 API Key）**：仅在生产代码改动达到行数门槛时，轮次结束后自动调用轻量只读子 Agent `vibecraft-reviewer` 写入深度解释。
+     - **可选 · 外置模型静默解读（`byok-silent`，OpenAI / Gemini / Anthropic / 本地 Ollama）**：不打断对话；打开右侧栏时对已结束轮次自动调用配置 API，未开栏时由静态卡与 Artifact 兜底。切换服务商或接口域名时自动清空旧 API Key 防止凭据泄漏。
    - **一键重构联动**：点击任意发现的问题即可把精准重构指令直接发给当前对话 Agent，点击文件名可在 Antigravity 中直接打开查看。
 
 ---

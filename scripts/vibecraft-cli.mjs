@@ -66,10 +66,17 @@ async function main() {
     const artifactDirectoryPath = args['artifact-dir'] || '';
     const workspaceRoot = args.workspace ? resolve(args.workspace) : '';
     const timeline = loadConversationTimeline({ conversationId, workspaceRoot, artifactDirectoryPath });
-    const targetKey = args['turn-key'] || timeline.latestTurnKey;
-    const turn = timeline.turns.find((t) => t.turnKey === targetKey) || timeline.turns.at(-1) || null;
+    const explicitKey = typeof args['turn-key'] === 'string' ? args['turn-key'].trim() : '';
+    const turn = explicitKey
+      ? timeline.turns.find((t) => t.turnKey === explicitKey) || null
+      : timeline.turns.find((t) => t.turnKey === timeline.latestTurnKey) || timeline.turns.at(-1) || null;
     if (!turn) {
-      printJson({ ok: false, error: 'No turn found for conversation.', conversationId });
+      printJson({
+        ok: false,
+        error: explicitKey ? `Turn not found: ${explicitKey}` : 'No turn found for conversation.',
+        conversationId,
+        turnKey: explicitKey || undefined,
+      });
       process.exit(1);
     }
     printJson({
@@ -117,16 +124,23 @@ async function main() {
       source,
     });
     let artifactPath = '';
+    let artifactWarning = '';
     if (createSettingsStore().get().syncArtifactCard) {
-      const timeline = loadConversationTimeline({ conversationId, artifactDirectoryPath });
-      const richTurn = timeline.turns.find((t) => t.turnKey === turnKey) || timeline.turns.at(-1);
-      const synced = syncTurnReviewArtifact({
-        conversationId,
-        artifactDirectoryPath,
-        turn: richTurn,
-        allTurns: timeline.turns,
-      });
-      artifactPath = synced?.artifactPath || '';
+      try {
+        const timeline = loadConversationTimeline({ conversationId, artifactDirectoryPath, onlyLatest: true });
+        const richTurn = timeline.turns.find((t) => t.turnKey === turnKey);
+        if (richTurn && richTurn.turnKey === timeline.latestTurnKey) {
+          const synced = syncTurnReviewArtifact({
+            conversationId,
+            artifactDirectoryPath,
+            turn: richTurn,
+            allTurns: timeline.turns,
+          });
+          artifactPath = synced?.artifactPath || '';
+        }
+      } catch (err) {
+        artifactWarning = err?.message || 'Artifact sync failed';
+      }
     }
     printJson({
       ok: true,
@@ -138,6 +152,7 @@ async function main() {
       restraintScore: saved.craftVerdict?.restraintScore,
       findingsCount: Array.isArray(saved.findings) ? saved.findings.length : 0,
       artifactPath,
+      ...(artifactWarning ? { artifactWarning } : {}),
     });
     return;
   }

@@ -1,13 +1,25 @@
 #!/usr/bin/env node
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(__dirname, '..');
+export const REPO_ROOT = resolve(__dirname, '..');
 const PLUGIN_NAME = 'vibecraft';
-const TARGET_ROOT = process.env.VIBECRAFT_INSTALL_DIR || join(homedir(), '.gemini', 'config', 'plugins', PLUGIN_NAME);
+const TARGET_ROOT = resolve(process.env.VIBECRAFT_INSTALL_DIR || join(homedir(), '.gemini', 'config', 'plugins', PLUGIN_NAME));
 
 const INCLUDE_PATHS = [
   'plugin.json',
@@ -24,51 +36,119 @@ const INCLUDE_PATHS = [
   'sidecars',
 ];
 
-const args = new Set(process.argv.slice(2));
-const isUninstall = args.has('--uninstall') || args.has('uninstall');
-const useSymlink = args.has('--link') || args.has('--symlink');
+function canonical(p) {
+  try { return realpathSync(p); } catch { return resolve(p); }
+}
 
-if (isUninstall) {
-  if (!existsSync(TARGET_ROOT)) {
-    console.log(`VibeCraft is not installed at ${TARGET_ROOT}`);
-    process.exit(0);
+function isSameOrAncestor(ancestor, descendant) {
+  const rel = relative(ancestor, descendant);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+function isSymlink(p) {
+  try { return lstatSync(p).isSymbolicLink(); } catch { return false; }
+}
+
+function isRecognizedVibeCraftInstall(dir) {
+  const manifestPath = join(dir, 'plugin.json');
+  if (!existsSync(manifestPath)) return false;
+  try {
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    return manifest?.name === PLUGIN_NAME;
+  } catch {
+    return false;
   }
-  rmSync(TARGET_ROOT, { recursive: true, force: true });
-  console.log(`Uninstalled VibeCraft from ${TARGET_ROOT}`);
-  process.exit(0);
 }
 
-mkdirSync(dirname(TARGET_ROOT), { recursive: true });
+export function assertSafeTargetDir(targetDir, { repoRoot = REPO_ROOT, home = homedir() } = {}) {
+  const resolvedTarget = resolve(targetDir);
+  const realRepo = canonical(repoRoot);
+  const realHome = canonical(home);
+  const realTarget = canonical(resolvedTarget);
+  const rootPath = parse(resolvedTarget).root;
 
-if (existsSync(TARGET_ROOT) || isSymlink(TARGET_ROOT)) {
-  rmSync(TARGET_ROOT, { recursive: true, force: true });
+  if (resolvedTarget === rootPath || realTarget === parse(realTarget).root) {
+    throw new Error(`Refusing to modify filesystem root: ${resolvedTarget}`);
+  }
+  if (resolvedTarget === resolve(home) || realTarget === realHome) {
+    throw new Error(`Refusing to modify home directory: ${resolvedTarget}`);
+  }
+  // Reject installing onto or deleting the source repo itself, any ancestor of it, or any path inside it.
+  if (isSameOrAncestor(realTarget, realRepo) || isSameOrAncestor(realRepo, realTarget)) {
+    throw new Error(`Refusing unsafe target inside or containing source repository: ${resolvedTarget}`);
+  }
+
+  if (isSymlink(resolvedTarget)) {
+    return { resolvedTarget, kind: 'symlink' };
+  }
+  if (!existsSync(resolvedTarget)) {
+    return { resolvedTarget, kind: 'absent' };
+  }
+  const entries = readdirSync(resolvedTarget);
+  if (entries.length === 0) {
+    return { resolvedTarget, kind: 'empty' };
+  }
+  if (!isRecognizedVibeCraftInstall(resolvedTarget)) {
+    throw new Error(`Refusing to remove unrecognized non-empty directory (missing VibeCraft plugin.json): ${resolvedTarget}`);
+  }
+  return { resolvedTarget, kind: 'installed' };
 }
 
-if (useSymlink && process.platform !== 'win32') {
-  symlinkSync(REPO_ROOT, TARGET_ROOT, 'dir');
-  console.log(`Linked VibeCraft plugin: ${TARGET_ROOT} -> ${REPO_ROOT}`);
-} else {
-  mkdirSync(TARGET_ROOT, { recursive: true });
+function removeTargetSafely(targetDir, opts) {
+  const info = assertSafeTargetDir(targetDir, opts);
+  if (info.kind === 'absent') return false;
+  if (info.kind === 'symlink') {
+    unlinkSync(info.resolvedTarget);
+    return true;
+  }
+  rmSync(info.resolvedTarget, { recursive: true, force: true });
+  return true;
+}
+
+export function runInstaller({ argv = process.argv.slice(2), targetDir = TARGET_ROOT, repoRoot = REPO_ROOT, home = homedir() } = {}) {
+  const args = new Set(argv);
+  const isUninstall = args.has('--uninstall') || args.has('uninstall');
+  const useSymlink = args.has('--link') || args.has('--symlink');
+
+  if (isUninstall) {
+    const removed = removeTargetSafely(targetDir, { repoRoot, home });
+    return removed
+      ? `Uninstalled VibeCraft from ${resolve(targetDir)}`
+      : `VibeCraft is not installed at ${resolve(targetDir)}`;
+  }
+
+  const info = assertSafeTargetDir(targetDir, { repoRoot, home });
+  mkdirSync(dirname(info.resolvedTarget), { recursive: true });
+  removeTargetSafely(info.resolvedTarget, { repoRoot, home });
+
+  if (useSymlink && process.platform !== 'win32') {
+    symlinkSync(repoRoot, info.resolvedTarget, 'dir');
+    return `Linked VibeCraft plugin: ${info.resolvedTarget} -> ${repoRoot}`;
+  }
+
+  mkdirSync(info.resolvedTarget, { recursive: true });
   for (const rel of INCLUDE_PATHS) {
-    const src = join(REPO_ROOT, rel);
+    const src = join(repoRoot, rel);
     if (!existsSync(src)) continue;
-    cpSync(src, join(TARGET_ROOT, rel), { recursive: true });
+    cpSync(src, join(info.resolvedTarget, rel), { recursive: true });
   }
   if (process.platform !== 'win32') {
     for (const exe of ['scripts/hook.mjs', 'scripts/vibecraft-cli.mjs', 'scripts/install.mjs', 'scripts/install.sh']) {
-      const p = join(TARGET_ROOT, exe);
+      const p = join(info.resolvedTarget, exe);
       if (existsSync(p)) {
         try { chmodSync(p, 0o755); } catch {}
       }
     }
   }
-  console.log(`Installed VibeCraft plugin to ${TARGET_ROOT}`);
+  return `Installed VibeCraft plugin to ${info.resolvedTarget}`;
 }
 
-function isSymlink(p) {
+const isDirectRun = process.argv[1] && canonical(fileURLToPath(import.meta.url)) === canonical(process.argv[1]);
+if (isDirectRun) {
   try {
-    return lstatSync(p).isSymbolicLink();
-  } catch {
-    return false;
+    console.log(runInstaller());
+  } catch (err) {
+    process.stderr.write(`[vibecraft install] ${err?.message || err}\n`);
+    process.exit(1);
   }
 }

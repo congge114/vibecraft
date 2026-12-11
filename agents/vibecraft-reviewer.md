@@ -24,9 +24,14 @@ description: >-
    - `cohesionScore` 与 `restraintScore` 客观打分（0–100），不虚高也不苛刻；没有问题时 `findings` 返回 `[]`。
    - 每条 `finding` 必须基于真实代码证据，给出准确的 `file`、`lines`、`explanation`、`suggestion`，以及一段可直接发给主 Agent 执行的精准 `refactorPrompt`。
 3. 如提供了写入能力（或由调用方要求落盘），通过 CLI 保存审查结果（仅写入会话 `.vibecraft/reviews.json`，绝不触碰项目业务文件）：
-   ```bash
-   node "<PLUGIN_ROOT>/scripts/vibecraft-cli.mjs" save-review --conversation-id "<conversationId>" --turn-key "<turnKey>" --source "agent" --stdin <<'EOF'
-   { ...JSON... }
-   EOF
-   ```
+   - macOS / Linux：
+     ```bash
+     node "<PLUGIN_ROOT>/scripts/vibecraft-cli.mjs" save-review --conversation-id "<conversationId>" --turn-key "<turnKey>" --source "agent" --stdin <<'EOF'
+     { ...JSON... }
+     EOF
+     ```
+   - Windows（或任意跨平台环境，先写入临时 JSON 文件再传入 `--file`）：
+     ```bash
+     node "<PLUGIN_ROOT>/scripts/vibecraft-cli.mjs" save-review --conversation-id "<conversationId>" --turn-key "<turnKey>" --source "agent" --file "<review-json-path>"
+     ```
 4. 向主控返回精简结论（一句话总结 + 评分 + 问题条数 + 是否已写入右侧栏）。

@@ -8,10 +8,11 @@ import { join } from 'node:path';
 import { PLUGIN_ROOT } from '../lib/paths.mjs';
 import { createSettingsStore, validateBaseUrl } from '../lib/settings.mjs';
 import { cleanUserText, extractToolEdits, parseTranscriptTurns } from '../lib/transcript-parser.mjs';
-import { analyzeTurnCraft } from '../lib/craft-analyzer.mjs';
+import { analyzeTurnCraft, isAnalyzableCodeFile } from '../lib/craft-analyzer.mjs';
 import { finalizeHookTurn, loadConversationTimeline, recordHookEdit, saveTurnReview } from '../lib/review-store.mjs';
 import { buildLocalFallbackReview, normalizeReviewPayload, requestByokReview } from '../lib/ai-reviewer.mjs';
 import { ARTIFACT_FILENAME } from '../lib/review-presenter.mjs';
+import { assertSafeTargetDir, runInstaller } from '../scripts/install.mjs';
 
 function makeTempDir(prefix = 'vibecraft-test-') {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -47,6 +48,14 @@ test('extractToolEdits parses edit_file, write_file, and apply_edits calls safel
   assert.equal(batch.length, 2);
   assert.equal(batch[0].action, 'create');
   assert.equal(batch[1].relPath, 'src/c.js');
+
+  const wtf = extractToolEdits({
+    name: 'write_to_file',
+    args: { TargetFile: '/repo/src/d.js', CodeContent: 'export const v = 1;\n', Overwrite: true },
+  }, '/repo');
+  assert.equal(wtf.length, 1);
+  assert.equal(wtf[0].relPath, 'src/d.js');
+  assert.equal(wtf[0].action, 'edit');
 
   assert.deepEqual(extractToolEdits({ name: 'read_file', args: { Path: '/repo/x.js' } }, '/repo'), []);
 });
@@ -216,7 +225,12 @@ test('review-store + hook flow + save-review CLI integrate end-to-end', () => {
     assert.ok(finalized.turn);
     assert.equal(finalized.hasReview, false);
 
-    // Stop hook should trigger auto-agent review once (default mode = auto-agent)
+    // Default reviewMode is now manual (non-intrusive); explicitly enable auto-agent to test Stop continuation
+    const settingsStore = createSettingsStore({ settingsDir });
+    assert.equal(settingsStore.get().reviewMode, 'manual');
+    settingsStore.update({ reviewMode: 'auto-agent' });
+
+    // Stop hook should trigger auto-agent review once when auto-agent is enabled
     const stopOut = execFileSync(process.execPath, [join(PLUGIN_ROOT, 'scripts', 'hook.mjs'), 'Stop'], {
       input: JSON.stringify({
         conversationId: convId,
@@ -368,6 +382,163 @@ test('settings validation and BYOK reviewer normalize structured output', async 
     });
     assert.equal(aiRes.headline, '精简网络层');
     assert.equal(aiRes.craftVerdict.restraintScore, 95);
+
+    // Switching endpoint origin without supplying a new key must clear old API key (P1 #2)
+    const switched = store.update({ aiProvider: 'gemini', aiBaseUrl: '' });
+    assert.equal(switched.hasApiKey, false);
+    assert.equal(switched.apiKeyClearedDueToEndpointChange, true);
+
+    // Gemini key must travel via x-goog-api-key header, NOT URL query string (P2 #8)
+    let capturedUrl = '';
+    let capturedHeaders = {};
+    store.update({ aiProvider: 'gemini', aiApiKey: 'gem-secret-key' });
+    await requestByokReview({
+      turn: mockTurn,
+      settings: store.get(),
+      fetchImpl: async (url, opts) => {
+        capturedUrl = String(url);
+        capturedHeaders = opts.headers;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            candidates: [{ content: { parts: [{ text: JSON.stringify({ headline: 'ok', summary: 'ok' }) }] } }],
+          }),
+        };
+      },
+    });
+    assert.ok(!capturedUrl.includes('gem-secret-key'), 'Gemini API key must not be in URL');
+    assert.equal(capturedHeaders['x-goog-api-key'], 'gem-secret-key');
+
+    // OpenAI baseUrl already ending in /chat/completions must not double-append (P2 #8)
+    store.update({ aiProvider: 'openai', aiBaseUrl: 'http://127.0.0.1:11434/v1/chat/completions', aiApiKey: 'local-key' });
+    await requestByokReview({
+      turn: mockTurn,
+      settings: store.get(),
+      fetchImpl: async (url) => {
+        capturedUrl = String(url);
+        return fakeFetch();
+      },
+    });
+    assert.equal(capturedUrl, 'http://127.0.0.1:11434/v1/chat/completions');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P0 installer refuses unsafe targets and installs cleanly into safe target', () => {
+  const dir = makeTempDir('vibecraft-inst-');
+  try {
+    assert.throws(() => assertSafeTargetDir(PLUGIN_ROOT), /source repository/i);
+    assert.throws(() => assertSafeTargetDir(join(PLUGIN_ROOT, '..')), /source repository/i);
+
+    const foreign = join(dir, 'foreign-dir');
+    mkdirSync(foreign, { recursive: true });
+    writeFileSync(join(foreign, 'notes.txt'), 'keep me');
+    assert.throws(() => assertSafeTargetDir(foreign), /unrecognized non-empty directory/i);
+
+    const safeTarget = join(dir, 'plugins', 'vibecraft');
+    const msg = runInstaller({ argv: [], targetDir: safeTarget });
+    assert.match(msg, /Installed VibeCraft/);
+    const unMsg = runInstaller({ argv: ['--uninstall'], targetDir: safeTarget });
+    assert.match(unMsg, /Uninstalled VibeCraft/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1/P2 craft-analyzer ignores untouched legacy functions, chained calls, and multi-impl abstractions', () => {
+  const dir = makeTempDir('vibecraft-craft-');
+  try {
+    assert.equal(isAnalyzableCodeFile('src/app.ts'), true);
+    assert.equal(isAnalyzableCodeFile('README.md'), false);
+    assert.equal(isAnalyzableCodeFile('tests/app.test.mjs'), false);
+
+    // File with an untouched 85-line legacy function + a 1-line comment edit at top
+    const legacyLines = [
+      '// touched comment line',
+      'export function legacyBig() {',
+      ...Array.from({ length: 82 }, (_, i) => `  const v${i} = ${i};`),
+      '  return v0;',
+      '}',
+      'export function formatCell(v) {',
+      '  return String(v).replace(/a/g, "b").trim();',
+      '}',
+      'abstract class BaseAdapter {}',
+      'class FooAdapter extends BaseAdapter {}',
+      'class BarAdapter extends BaseAdapter {}',
+    ];
+    const file = join(dir, 'sample.js');
+    writeFileSync(file, legacyLines.join('\n') + '\n');
+
+    const analysis = analyzeTurnCraft({
+      workspaceRoot: dir,
+      preferRecordedDiff: true,
+      files: [{
+        path: file,
+        relPath: 'sample.js',
+        action: 'edit',
+        addedLines: 1,
+        removedLines: 0,
+        diffPreview: '@@ -1,1 +1,1 @@\n+// touched comment line',
+        snippets: [{ targetSnippet: '', replacementSnippet: '// touched comment line' }],
+      }],
+    });
+
+    assert.equal(analysis.findings.some((f) => f.title === '函数过长或嵌套过深'), false, 'untouched legacy function must not be penalized');
+    assert.equal(analysis.findings.some((f) => f.title === '仅转发调用的包装函数'), false, 'chained call must not trigger wrapper warning');
+    assert.equal(analysis.findings.some((f) => f.title === '抽象层缺少多个具体实现'), false, 'multi-impl abstraction must not trigger warning');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1 failed edits do not resurrect from transcript and invalid turnKey is rejected', () => {
+  const dir = makeTempDir('vibecraft-store-');
+  const convId = '22222222-3333-4444-5555-666666666666';
+  const appData = join(dir, 'appdata');
+  const brainDir = join(appData, 'brain', convId);
+  const logsDir = join(brainDir, '.system_generated', 'logs');
+  const repoDir = join(dir, 'repo');
+  mkdirSync(logsDir, { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
+
+  try {
+    const env = { ...process.env, ANTIGRAVITY_APP_DATA_DIR: appData, PLUGIN_DATA: join(appData, 'plugin_data', 'vibecraft') };
+    const transcriptFile = join(logsDir, 'transcript.jsonl');
+    writeFileSync(transcriptFile, [
+      JSON.stringify({ step_index: 1, type: 'USER_INPUT', created_at: '2026-12-12T01:00:00Z', content: '<USER_REQUEST>改一个不存在的块</USER_REQUEST>' }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-12T01:00:05Z',
+        content: '编辑失败了',
+        tool_calls: [{ name: 'edit_file', args: { Path: join(repoDir, 'ghost.js'), Target: 'old\n', Replacement: 'new\n'.repeat(10) } }],
+      }),
+    ].join('\n') + '\n');
+
+    // Hook observed that this edit FAILED
+    recordHookEdit({
+      conversationId: convId,
+      artifactDirectoryPath: brainDir,
+      cwd: repoDir,
+      lastUserInput: '改一个不存在的块',
+      error: 'Target text not found',
+      toolCall: { name: 'edit_file', args: { Path: join(repoDir, 'ghost.js'), Target: 'old\n', Replacement: 'new\n'.repeat(10) } },
+      env,
+    });
+
+    const timeline = loadConversationTimeline({ conversationId: convId, workspaceRoot: repoDir, artifactDirectoryPath: brainDir, env });
+    assert.equal(timeline.turns.length, 1);
+    assert.equal(timeline.turns[0].files.length, 0, 'failed edit must not resurrect from transcript');
+
+    assert.throws(() => saveTurnReview({
+      conversationId: convId,
+      artifactDirectoryPath: brainDir,
+      turnKey: 'turn-999',
+      review: { headline: 'invalid' },
+      env,
+    }), (err) => err.status === 404);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

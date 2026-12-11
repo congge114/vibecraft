@@ -48,6 +48,13 @@ test('Turn Lens standalone server serves UI assets, settings, timeline, and BYOK
 
     const badConv = await fetch(`${base}/api/timeline?conversationId=../../etc/passwd`);
     assert.equal(badConv.status, 400);
+
+    const badTurnReview = await fetch(`${base}/api/review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversationId: convId, turnKey: 'turn-999' }),
+    });
+    assert.equal(badTurnReview.status, 404);
   } finally {
     await new Promise((r) => server.close(r));
     rmSync(dir, { recursive: true, force: true });

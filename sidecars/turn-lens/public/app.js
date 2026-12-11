@@ -60,6 +60,8 @@
     etag: '',
     settings: null,
     reviewBusy: false,
+    pollSeq: 0,
+    openDiffKeys: new Set(),
     autoByokTriggered: new Set(),
     toastTimer: null,
   };
@@ -193,6 +195,14 @@
     }
   }
 
+  function computeEditSignature(turn) {
+    const files = Array.isArray(turn?.files) ? turn.files : [];
+    const parts = files
+      .map((f) => `${f.relPath || f.path || ''}:${f.action || ''}:${f.editCount || 0}:${f.addedLines || 0}:${f.removedLines || 0}`)
+      .sort();
+    return `${turn?.turnKey || ''}|${turn?.totalAdded || 0}|${turn?.totalRemoved || 0}|${parts.join(',')}`;
+  }
+
   async function runByokReview(turn, { silent = false } = {}) {
     if (!turn || state.reviewBusy) return;
     state.reviewBusy = true;
@@ -205,6 +215,8 @@
           conversationId: state.conversationId,
           turnKey: turn.turnKey,
           workspace: state.workspaceUri,
+          auto: silent,
+          expectedEditSignature: computeEditSignature(turn),
         },
       });
       state.etag = '';
@@ -212,7 +224,7 @@
       setStatus('');
       if (!silent) showToast('已完成本轮改动 AI 解读');
     } catch (err) {
-      setStatus(`外置模型解读失败：${err.message}`, true);
+      if (!silent) setStatus(`外置模型解读失败：${err.message}`, true);
     } finally {
       state.reviewBusy = false;
       els.reviewBtn.disabled = false;
@@ -255,14 +267,34 @@
     }
   }
 
-  function renderFindings(findings) {
+  function renderFindings(findings, files = []) {
     els.findingsCount.textContent = String(findings.length);
     els.findingsList.replaceChildren();
     els.findingsEmpty.hidden = findings.length > 0;
 
+    const uriByPath = new Map();
+    for (const f of files) {
+      if (!f?.uri) continue;
+      if (f.relPath) uriByPath.set(f.relPath, f.uri);
+      if (f.path) uriByPath.set(f.path, f.uri);
+    }
+    const canOpenAux = Boolean(window.sidecar?.ui?.toggleAuxPane);
+
     for (const item of findings) {
       const sev = ['high', 'medium', 'low'].includes(item.severity) ? item.severity : 'medium';
       const loc = item.file ? `${item.file}${item.lines ? `:${item.lines}` : ''}` : '';
+      const targetUri = item.file ? uriByPath.get(item.file) : '';
+      const locNode = loc
+        ? (canOpenAux && targetUri
+            ? el('button', {
+                type: 'button',
+                className: 'link-action finding-loc',
+                text: loc,
+                title: '在 Antigravity 中打开该文件',
+                onclick: () => window.sidecar.ui.toggleAuxPane({ tabType: 'fileView', uri: targetUri }),
+              })
+            : el('div', { className: 'finding-loc', text: loc }))
+        : null;
       const actions = item.refactorPrompt
         ? [el('button', {
             type: 'button',
@@ -277,7 +309,7 @@
             el('span', { className: 'finding-title', text: item.title || '代码结构建议' }),
             el('span', { className: 'axis-tag', text: AXIS_LABEL[item.axis] || '代码体检' }),
           ]),
-          loc ? el('div', { className: 'finding-loc', text: loc }) : null,
+          locNode,
           item.explanation ? el('p', { className: 'finding-text', text: item.explanation }) : null,
           item.suggestion ? el('p', { className: 'finding-suggestion', text: `建议：${item.suggestion}` }) : null,
           actions.length ? el('div', { className: 'finding-actions' }, actions) : null,
@@ -286,12 +318,13 @@
     }
   }
 
-  function renderFiles(files, fileNotes) {
+  function renderFiles(turnKey, files, fileNotes) {
     els.filesCount.textContent = String(files.length);
     els.filesList.replaceChildren();
 
     for (const file of files) {
       const displayName = file.relPath || file.path || '未命名文件';
+      const detailKey = `${turnKey}:${displayName}`;
       const note = fileNotes[file.relPath] || fileNotes[file.path] || '';
       const canOpenFile = Boolean(window.sidecar?.ui?.toggleAuxPane && file.uri);
 
@@ -321,7 +354,15 @@
         renderDiffLines(file.diffText || file.diffPreview),
       ]);
 
-      els.filesList.append(el('details', { className: 'file-details' }, [summary, body]));
+      const details = el('details', {
+        className: 'file-details',
+        open: state.openDiffKeys.has(detailKey),
+      }, [summary, body]);
+      details.addEventListener('toggle', () => {
+        if (details.open) state.openDiffKeys.add(detailKey);
+        else state.openDiffKeys.delete(detailKey);
+      });
+      els.filesList.append(details);
     }
   }
 
@@ -367,8 +408,8 @@
     els.askAgentBtn.hidden = !byokReady;
 
     renderHighlights(Array.isArray(activeReview.changeHighlights) ? activeReview.changeHighlights : []);
-    renderFindings(Array.isArray(activeReview.findings) ? activeReview.findings : (turn.staticAnalysis?.findings || []));
-    renderFiles(files, activeReview.fileNotes && typeof activeReview.fileNotes === 'object' ? activeReview.fileNotes : {});
+    renderFindings(Array.isArray(activeReview.findings) ? activeReview.findings : (turn.staticAnalysis?.findings || []), files);
+    renderFiles(turn.turnKey, files, activeReview.fileNotes && typeof activeReview.fileNotes === 'object' ? activeReview.fileNotes : {});
   }
 
   function maybeTriggerSilentByok(turns, settings) {
@@ -376,16 +417,17 @@
       return;
     }
     const latest = turns.at(-1);
-    if (!latest || latest.review || !latest.files?.length) return;
+    if (!latest || latest.review || !latest.finalizedAt || latest.editConfidence === 'unconfirmed' || !latest.files?.length) return;
     const changed = (latest.totalAdded || 0) + (latest.totalRemoved || 0);
     if (changed < (settings.minChangedLinesForAuto ?? 6)) return;
-    const dedupeKey = `${state.conversationId}:${latest.turnKey}:${latest.totalAdded}:${latest.totalRemoved}`;
+    const dedupeKey = `${state.conversationId}:${computeEditSignature(latest)}`;
     if (state.autoByokTriggered.has(dedupeKey)) return;
     state.autoByokTriggered.add(dedupeKey);
     void runByokReview(latest, { silent: true });
   }
 
   async function pollTimeline(force = false) {
+    const seq = ++state.pollSeq;
     const params = new URLSearchParams();
     if (state.conversationId) params.set('conversationId', state.conversationId);
     if (state.workspaceUri) params.set('workspace', state.workspaceUri);
@@ -393,6 +435,7 @@
 
     try {
       const data = await apiFetch(`/api/timeline?${params.toString()}`);
+      if (seq !== state.pollSeq) return;
       els.liveDot.classList.remove('stale');
       if (data.unchanged) return;
 
@@ -412,13 +455,13 @@
       renderSelectedTurn();
       maybeTriggerSilentByok(state.turns, state.settings);
     } catch {
-      els.liveDot.classList.add('stale');
+      if (seq === state.pollSeq) els.liveDot.classList.add('stale');
     }
   }
 
   function populateSettingsDialog() {
     const s = state.settings || {
-      reviewMode: 'auto-agent',
+      reviewMode: 'manual',
       minChangedLinesForAuto: 6,
       syncArtifactCard: true,
       inlineSummaryCard: true,
@@ -519,7 +562,11 @@
       const res = await apiFetch('/api/settings/update', { method: 'POST', body: patch });
       state.settings = res.settings;
       els.settingsDialog.close('saved');
-      showToast('设置已保存');
+      showToast(
+        res.settings?.apiKeyClearedDueToEndpointChange
+          ? '已切换服务地址，为防密钥泄漏已清空旧 Key，请重新填写'
+          : '设置已保存'
+      );
       void pollTimeline(true);
     } catch (err) {
       els.settingsError.textContent = err.message;

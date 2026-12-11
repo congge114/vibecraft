@@ -138,24 +138,24 @@
         <fieldset class="field-group">
           <legend class="field-legend">AI 审查驱动方式</legend>
           <label class="radio-row">
-            <input type="radio" name="reviewMode" value="auto-agent" autofocus>
+            <input type="radio" name="reviewMode" value="manual" autofocus>
             <span>
-              <strong>内置审查子 Agent（自动，零 API Key）</strong>
-              <small>有实质代码改动时，轮次结束后自动调用轻量审查子 Agent 写入解释。</small>
+              <strong>即时静态体检 + 手动点选解读（默认，零打扰）</strong>
+              <small>每轮结束自动出免点开静态体检卡片，绝不占用对话步骤；需要深度解释时点按钮即可。</small>
             </span>
           </label>
           <label class="radio-row">
-            <input type="radio" name="reviewMode" value="manual">
+            <input type="radio" name="reviewMode" value="auto-agent">
             <span>
-              <strong>即时静态体检 + 手动点选解读</strong>
-              <small>绝不额外占用对话步骤；需要深度解释时点击右侧栏按钮即可。</small>
+              <strong>内置审查子 Agent（自动，零 API Key）</strong>
+              <small>生产代码改动达门槛时，轮次结束后自动调用轻量审查子 Agent 写入解释。</small>
             </span>
           </label>
           <label class="radio-row">
             <input type="radio" name="reviewMode" value="byok-silent">
             <span>
-              <strong>外置模型后台静默解读（BYOK / 本地模型）</strong>
-              <small>完全不打断对话，由侧边栏后台静默调用下方配置的 API。</small>
+              <strong>外置模型静默解读（开栏自动审查已结束轮次）</strong>
+              <small>不打断对话；打开右侧栏时对已结束轮次自动调用下方 API，闭栏时由静态卡与文档兜底。</small>
             </span>
           </label>
         </fieldset>

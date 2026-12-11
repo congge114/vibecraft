@@ -2,7 +2,7 @@
 import { PLUGIN_ROOT } from '../lib/paths.mjs';
 import { createSettingsStore } from '../lib/settings.mjs';
 import { finalizeHookTurn, loadConversationTimeline, recordHookEdit } from '../lib/review-store.mjs';
-import { evaluateInlineCardInjection, syncTurnReviewArtifact } from '../lib/review-presenter.mjs';
+import { countProductionChangedLines, evaluateInlineCardInjection, syncTurnReviewArtifact } from '../lib/review-presenter.mjs';
 
 const eventName = process.argv[2] || 'PostToolUse';
 
@@ -14,11 +14,22 @@ function writeOutput(obj) {
   }
 }
 
+function trySyncArtifact(opts) {
+  try {
+    return Boolean(syncTurnReviewArtifact(opts));
+  } catch (err) {
+    if (process.env.VIBECRAFT_DEBUG === '1') {
+      process.stderr.write(`[vibecraft artifact sync warning] ${err?.message || err}\n`);
+    }
+    return false;
+  }
+}
+
 function handleEvent(name, payload) {
   if (!payload || typeof payload !== 'object') return {};
 
   if (name === 'PostToolUse') {
-    if (payload.error) return {};
+    // Pass failed edit tool calls too so review-store marks the turn as hook-observed without adding failed files.
     recordHookEdit(payload);
     return {};
   }
@@ -30,14 +41,17 @@ function handleEvent(name, payload) {
       conversationId: payload.conversationId,
       artifactDirectoryPath: payload.artifactDirectoryPath,
       workspaceRoot: payload.cwd || payload.workspacePaths?.[0] || '',
+      onlyLatest: true,
     });
-    const latestEdited = [...(timeline.turns || [])].reverse().find((t) => Array.isArray(t.files) && t.files.length > 0);
-    if (!latestEdited) return {};
+    const currentTurn = timeline.turns?.at(-1);
+    if (!currentTurn || !Array.isArray(currentTurn.files) || currentTurn.files.length === 0) return {};
+
+    let artifactAvailable = false;
     if (settings.syncArtifactCard) {
-      syncTurnReviewArtifact({
+      artifactAvailable = trySyncArtifact({
         conversationId: payload.conversationId,
         artifactDirectoryPath: payload.artifactDirectoryPath,
-        turn: latestEdited,
+        turn: currentTurn,
         allTurns: timeline.turns,
       });
     }
@@ -47,6 +61,7 @@ function handleEvent(name, payload) {
       transcriptPath: payload.transcriptPath,
       timeline,
       settings,
+      artifactAvailable,
     });
     if (!inline?.markdown) return {};
     return {
@@ -74,16 +89,17 @@ function handleEvent(name, payload) {
         conversationId: payload.conversationId,
         artifactDirectoryPath: payload.artifactDirectoryPath,
         workspaceRoot: payload.cwd || payload.workspacePaths?.[0] || '',
+        onlyLatest: true,
       });
       const richTurn = timeline.turns.find((t) => t.turnKey === turn.turnKey) || turn;
-      syncTurnReviewArtifact({
+      trySyncArtifact({
         conversationId: payload.conversationId,
         artifactDirectoryPath: payload.artifactDirectoryPath,
         turn: richTurn,
         allTurns: timeline.turns,
       });
     }
-    if (hasReview || payload.continuationActive === true) {
+    if (hasReview || payload.continuationActive === true || payload.fullyIdle === false) {
       return {};
     }
     if (payload.terminationReason && payload.terminationReason !== 'NO_TOOL_CALL') {
@@ -92,8 +108,11 @@ function handleEvent(name, payload) {
     if (settings.reviewMode !== 'auto-agent') {
       return {};
     }
+    if (turn.editConfidence === 'unconfirmed') {
+      return {};
+    }
 
-    const changedLines = (turn.totalAdded || 0) + (turn.totalRemoved || 0);
+    const changedLines = countProductionChangedLines(turn);
     if (changedLines < settings.minChangedLinesForAuto) {
       return {};
     }
