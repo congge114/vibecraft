@@ -247,7 +247,7 @@
       const filesTag = turn.files?.length
         ? ` · ${turn.files.length} 文件 (+${turn.totalAdded || 0}/-${turn.totalRemoved || 0})`
         : ' · 无改动';
-      const label = `第 ${turn.turnIndex} 轮${filesTag}`;
+      const label = `${mcp?.codex ? '工作区' : `第 ${turn.turnIndex} 轮`}${filesTag}`;
       els.turnSelect.append(el('option', { value: turn.turnKey, text: label }));
     }
     els.turnSelect.value = state.selectedTurnKey || state.latestEditedTurnKey || state.turns.at(-1).turnKey;
@@ -604,21 +604,40 @@
       const title = els.emptyState.querySelector('.empty-title');
       const description = els.emptyState.querySelector('.empty-desc');
       const emptyDescription = description.textContent.trim();
+      const workspaceInput = mcp.codex ? el('input', {
+        type: 'text', placeholder: '项目绝对路径', 'aria-label': '项目绝对路径',
+        className: 'text-input',
+      }) : null;
+      if (mcp.codex) {
+        els.turnSelect.setAttribute('aria-label', '工作区改动');
+        els.refreshBtn.setAttribute('aria-label', '刷新工作区改动');
+        els.refreshBtn.title = '刷新工作区改动';
+        els.liveDot.title = '实时同步工作区改动';
+        document.querySelector('#highlights-title').textContent = '工作区改动拆解';
+      }
       const attach = el('button', {
         type: 'button',
         className: 'btn-secondary',
-        text: '加载当前会话',
+        text: mcp.codex ? '加载当前项目' : '加载当前会话',
         onclick: async () => {
-          try { await mcp.requestCurrentConversation(); }
+          try {
+            const path = workspaceInput?.value.trim();
+            if (path) await mcp.loadWorkspace(path);
+            else await mcp.requestCurrentConversation();
+          }
           catch (error) { showToast(error.message); }
         },
       });
+      if (workspaceInput) els.emptyState.append(workspaceInput);
       els.emptyState.append(attach);
       function syncConversation() {
         const id = mcp.conversationId;
         attach.hidden = Boolean(id);
-        title.textContent = id ? '本会话还没有代码改动' : '加载当前会话的改动';
-        description.textContent = id ? emptyDescription : '加载后可在这里查看改动摘要、评分和逐文件差异。';
+        if (workspaceInput) workspaceInput.hidden = Boolean(id);
+        title.textContent = mcp.codex
+          ? (id ? '工作区没有待提交改动' : '加载当前项目的改动')
+          : (id ? '本会话还没有代码改动' : '加载当前会话的改动');
+        description.textContent = id && !mcp.codex ? emptyDescription : '加载后可在这里查看改动摘要、评分和逐文件差异。';
         if (id !== state.conversationId) {
           Object.assign(state, { conversationId: id, selectedTurnKey: '', latestEditedTurnKey: '', etag: '' });
           state.openDiffKeys.clear();
@@ -652,7 +671,7 @@
     await pollTimeline(true);
     setInterval(() => {
       if (!document.hidden) void pollTimeline(false);
-    }, 2500);
+    }, mcp?.codex ? 6000 : 2500);
   }
 
   void init();

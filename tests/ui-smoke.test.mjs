@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -48,6 +48,37 @@ test('Turn Lens MCP App serves the right-pane UI and refreshes the requested con
     assert.equal(results[6].isError, true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Codex thread entrypoint reviews a local Git workspace and detects later edits', () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'vibecraft-codex-'));
+  try {
+    execFileSync('git', ['init', '-q'], { cwd });
+    writeFileSync(join(cwd, 'sample.js'), 'const staged = true;\n');
+    execFileSync('git', ['add', 'sample.js'], { cwd });
+    writeFileSync(join(cwd, 'sample.js'), 'const staged = true;\nconst unstaged = true;\n');
+    writeFileSync(join(cwd, 'new.js'), 'const newFile = 1;\n');
+    const entry = fileURLToPath(new URL('../scripts/turn-lens-mcp.mjs', import.meta.url));
+    function invoke(requests) {
+      const input = requests.map(([method, params], id) => JSON.stringify({ jsonrpc: '2.0', id, method, params })).join('\n');
+      return execFileSync(process.execPath, [entry, '--codex'], { input, encoding: 'utf8' })
+        .trim().split('\n').map(line => JSON.parse(line).result);
+    }
+    const [catalog, result] = invoke([
+      ['tools/list'],
+      ['tools/call', { name: 'show_workspace_review', arguments: { workspaceRoot: cwd } }],
+    ]);
+    assert.deepEqual(catalog.tools[0]._meta['openai/ui'].entrypoints, [{ type: 'thread' }]);
+    assert.equal(result._meta.timeline.turns[0].totalAdded, 3);
+    const request = ['tools/call', {
+      name: 'refresh_workspace_review', arguments: { workspaceRoot: cwd, etag: result._meta.timeline.etag },
+    }];
+    assert.equal(invoke([request])[0]._meta.timeline.unchanged, true);
+    writeFileSync(join(cwd, 'new.js'), 'const newFile = 2;\n');
+    assert.notEqual(invoke([request])[0]._meta.timeline.etag, result._meta.timeline.etag);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
   }
 });
 

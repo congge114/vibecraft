@@ -60,6 +60,18 @@ npm run uninstall:plugin
 
 ## 本地调试与测试
 
+### 在 Codex 桌面版右侧查看
+
+在本仓库运行以下命令，安装 Codex 本地插件。
+
+```bash
+codex plugin marketplace add "$PWD"
+codex plugin add vibecraft@vibecraft-local
+```
+
+打开新会话，在右侧「新建标签页 → 更多工具」中选择「VibeCraft 改动解释」。填写项目绝对路径即可读取本地 Git 改动，也可以在会话里发送「用 VibeCraft 查看当前项目的 Git 改动」。面板显示工作区的待提交改动、双轴评分、审查建议和逐文件差异。
+
+本地预览可运行 `node scripts/codex-preview.mjs`，将打印出的地址打开在 Codex 右侧内置浏览器。
 ```bash
 # 运行完整单元与接口冒烟测试
 npm test

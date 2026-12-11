@@ -257,8 +257,19 @@ async function readPostJson(req) {
 }
 
 export async function startStandaloneServer(options = {}) {
-  const { env = process.env, port = Number(env.VIBECRAFT_PORT || 4418) } = options;
+  const { env = process.env, port = Number(env.VIBECRAFT_PORT || 4418), codexWorkspace } = options;
   const handlers = createTurnLensHandlers({ ...options, standalone: true });
+  const loadWorkspace = codexWorkspace ? (await import('../../lib/codex-workspace-review.mjs')).loadCodexWorkspaceReview : null;
+  const workspace = loadWorkspace ? await loadWorkspace(codexWorkspace) : null;
+  const preload = workspace ? `window.turnLensMcp = {
+    codex: true,
+    conversationId: ${JSON.stringify(workspace.conversationId)},
+    async timeline(etag) {
+      const response = await fetch('/api/timeline?' + new URLSearchParams({ etag }));
+      if (!response.ok) throw new Error('无法读取项目改动。');
+      return response.json();
+    }
+  };` : STANDALONE_PRELOAD;
   const server = createServer(async (req, res) => {
     try {
       if (req.headers.host && !/^(?:127\.0\.0\.1|localhost)(?::\d+)?$/i.test(req.headers.host)) {
@@ -270,17 +281,19 @@ export async function startStandaloneServer(options = {}) {
       const expectedMethod = API_ROUTES.get(path) ?? (ASSETS.has(path) || path === '/preload.js' ? 'GET' : null);
 
       let result;
-      if (!expectedMethod) {
+      if (!expectedMethod || (workspace && API_ROUTES.has(path) && path !== '/api/timeline')) {
         result = errorResult(404, 'NOT_FOUND', 'Route not found.');
       } else if (req.method !== expectedMethod) {
         result = { ...errorResult(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.'), headers: { Allow: expectedMethod } };
       } else if (path === '/preload.js') {
-        result = { status: 200, body: STANDALONE_PRELOAD, contentType: 'application/javascript; charset=utf-8' };
+        result = { status: 200, body: preload, contentType: 'application/javascript; charset=utf-8' };
       } else if (ASSETS.has(path)) {
         result = await handlers.asset(path);
       } else if (expectedMethod === 'POST') {
         const parsed = await readPostJson(req);
         result = parsed.data ? await handlers.api(path, parsed.data) : parsed;
+      } else if (workspace) {
+        result = { status: 200, body: await loadWorkspace(workspace.workspaceRoot, url.searchParams.get('etag')) };
       } else {
         result = await handlers.api(path, Object.fromEntries(url.searchParams));
       }
