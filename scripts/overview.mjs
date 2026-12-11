@@ -8,9 +8,17 @@ import { loadConversationTimeline } from '../lib/review-store.mjs';
 import { renderOverviewCard } from './overview-card.js';
 import { checkOverviewUpdate, installOverviewUpdate } from './overview-updates.mjs';
 
-const portFile = process.env.ANTIGRAVITY_CDP_PORT_FILE || join(
-  homedir(), 'Library', 'Application Support', 'Antigravity', 'DevToolsActivePort'
-);
+function defaultPortFile() {
+  if (process.platform === 'win32') {
+    return join(process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'), 'Antigravity', 'DevToolsActivePort');
+  }
+  if (process.platform === 'darwin') {
+    return join(homedir(), 'Library', 'Application Support', 'Antigravity', 'DevToolsActivePort');
+  }
+  return join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'Antigravity', 'DevToolsActivePort');
+}
+
+const portFile = process.env.ANTIGRAVITY_CDP_PORT_FILE || defaultPortFile();
 const once = process.argv.includes('--once');
 const clear = process.argv.includes('--clear');
 const score = (value) => Number.isFinite(value) ? Math.max(0, Math.min(100, Math.round(value))) : '—';

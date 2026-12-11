@@ -315,9 +315,26 @@ test('review-store + hook flow + save-review CLI integrate end-to-end', () => {
     }));
     assert.deepEqual(postAgain, {});
 
-    const timeline = loadConversationTimeline({ conversationId: convId, workspaceRoot: repoDir, artifactDirectoryPath: brainDir, env });
+    const timeline = loadConversationTimeline({ conversationId: convId, workspaceRoot: '', artifactDirectoryPath: brainDir, env });
     assert.equal(timeline.turns.length, 1);
+    assert.equal(timeline.workspaceRoot, repoDir, 'loadConversationTimeline should infer persisted workspaceRoot');
     assert.equal(timeline.turns[0].review.headline, '新增轻量加法工具函数');
+
+    // PreInvocation must stay silent on casual chat and inject only on explicit Turn Lens / audit intents
+    const preCasual = JSON.parse(execFileSync(process.execPath, [join(PLUGIN_ROOT, 'scripts', 'hook.mjs'), 'PreInvocation'], {
+      input: JSON.stringify({ conversationId: convId, invocationNum: 1, lastUserInput: '你好，今天天气怎么样' }),
+      env,
+      encoding: 'utf8',
+    }));
+    assert.deepEqual(preCasual, {});
+
+    const preExplicit = JSON.parse(execFileSync(process.execPath, [join(PLUGIN_ROOT, 'scripts', 'hook.mjs'), 'PreInvocation'], {
+      input: JSON.stringify({ conversationId: convId, invocationNum: 1, lastUserInput: '在右栏打开 VibeCraft 改动解释' }),
+      env,
+      encoding: 'utf8',
+    }));
+    assert.equal(preExplicit.injectSteps?.length, 1);
+    assert.match(preExplicit.injectSteps[0].systemMessage.systemMessage, new RegExp(convId));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

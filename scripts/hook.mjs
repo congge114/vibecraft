@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 import { isValidConversationId, PLUGIN_ROOT } from '../lib/paths.mjs';
 import { createSettingsStore } from '../lib/settings.mjs';
+import { cleanUserText } from '../lib/transcript-parser.mjs';
 import { finalizeHookTurn, loadConversationTimeline, recordHookEdit } from '../lib/review-store.mjs';
 import { countProductionChangedLines, evaluateInlineCardInjection, syncTurnReviewArtifact } from '../lib/review-presenter.mjs';
 
 const eventName = process.argv[2] || 'PostToolUse';
+const TURN_LENS_INTENT_RE = /vibecraft|turn[\s-]?lens|改动解释|右栏|右侧栏|侧边栏|打开.*(?:审查|改动|面板|解释)|审核|检测代码|审查代码|检查代码/i;
 
 function writeOutput(obj) {
   try {
@@ -30,6 +32,8 @@ function handleEvent(name, payload) {
 
   if (name === 'PreInvocation') {
     if (payload.invocationNum > 1 || !isValidConversationId(payload.conversationId)) return {};
+    const userText = cleanUserText(payload.lastUserInput ?? payload.last_user_input ?? '');
+    if (!TURN_LENS_INTENT_RE.test(userText)) return {};
     return {
       injectSteps: [{
         systemMessage: {
