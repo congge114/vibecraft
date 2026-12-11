@@ -1,0 +1,26 @@
+{
+  "command": "node",
+  "args": [
+    "main.mjs"
+  ],
+  "env": {
+    "VIBECRAFT_VERSION": "0.1.0"
+  },
+  "restart_policy": "always",
+  "display_name": "VibeCraft",
+  "description": "在对话页右侧栏展示本轮代码改动的白话解释与双轴体检（防粗暴重复 / 防过度设计），支持一键触发 AI 审查与精准重构。",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": true
+  },
+  "ui_config": {
+    "display_name": "VibeCraft",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "改动解释"
+      }
+    ]
+  }
+}

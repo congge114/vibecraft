@@ -1,0 +1,88 @@
+# VibeCraft (`vibecraft`)
+
+> **让 AI 写代码既不粗暴复制粘贴，也不乱造复杂框架；并在 Antigravity 对话页右侧栏实时审查、白话解释每一轮代码改动。**
+
+VibeCraft 是一个面向 Google Antigravity 的开源一体化插件（零运行时第三方依赖，纯 Node.js ≥ 20），包含两大核心能力：
+
+1. **VibeCraft 编程工艺 Skill（`skills/vibecraft/SKILL.md` + `rules/AGENTS.md`）**
+   - **防粗暴堆积（Cohesion）**：识别 ≥2–3 处重复规则、平行分支样板与超长面条函数，引导 AI 抽离为内聚、扁平的纯函数或映射表，优先复用项目已有工具。
+   - **防过度封装（Restraint）**：严禁为简单任务发明单实现 `AbstractBase*`、`Factory`、`StrategyRegistry`、`Manager`、透传空壳或未使用的“未来配置”。
+   - **区分偶发相似与真实重复**：避免把语义无关的两个分支硬揉成一个充满布尔开关的怪物函数。
+
+2. **Turn Lens 右侧栏插件（`sidecars/turn-lens/` + `hooks.json` + `agents/vibecraft-reviewer.md`）**
+   - **对话页右侧栏（Aux Pane）原生展示**：按轮次切换查看每轮改了哪些文件、增删行数、白话总结与模块拆解。
+   - **双轴代码平衡仪表**：实时展示本轮的「复用与封装」与「简洁与克制」评分与红黄绿健康灯。
+   - **双模 AI 审查驱动**：
+     - **默认 · 内置审查子 Agent（零 API Key）**：通过 `PostToolUse` + `Stop` 钩子自动记录本轮改动，并在有实质代码变动时自动（或手动点选）调用轻量只读子 Agent `vibecraft-reviewer` 写入白话解释与坏味道证据。
+     - **可选 · 外置模型后台静默解读（BYOK / 本地 Ollama）**：在右侧栏右上角齿轮配置 OpenAI 兼容 / Gemini / Anthropic / 本地模型接口后，完全不打断对话即可后台静默生成解释。
+   - **一键重构联动**：点击任意发现的问题即可把精准重构指令直接发给当前对话 Agent，点击文件名可在 Antigravity 中直接打开查看。
+
+---
+
+## 快速安装
+
+### macOS / Linux
+```bash
+sh ./scripts/install.sh
+```
+（开发者可用 `sh ./scripts/install.sh --link` 软链安装，修改源码即时生效。）
+
+### Windows (PowerShell)
+```powershell
+.\scripts\install.ps1
+```
+
+### 或直接用 Node / npm
+```bash
+npm run install:plugin
+# 卸载：
+npm run uninstall:plugin
+```
+
+安装完成后插件位于 `~/.gemini/config/plugins/vibecraft`，Antigravity 会自动发现并加载：
+- 技能：`vibecraft`
+- 审查子 Agent：`vibecraft-reviewer`
+- 规则：`rules/AGENTS.md`
+- 生命周期钩子：`hooks.json`（`PostToolUse` + `Stop`）
+- 对话页右侧栏面板：`改动解释`（`sidecar://vibecraft/turn-lens/`）
+
+---
+
+## 本地调试与测试
+
+```bash
+# 运行完整单元与接口冒烟测试
+npm test
+
+# 启动右侧栏独立预览服务（默认 http://127.0.0.1:4418）
+npm run standalone
+# 预览指定会话：
+# http://127.0.0.1:4418/?conversationId=<your-conversation-id>&workspace=/path/to/repo
+```
+
+---
+
+## 目录结构
+
+```text
+vibecraft/
+├── plugin.json                        # Antigravity 插件清单
+├── hooks.json                         # PostToolUse 改动捕获 + Stop 自动审查触发
+├── skills/vibecraft/                  # 防重复 / 防过度封装 Skill 与正反例决策表
+├── agents/vibecraft-reviewer.md       # 只读代码审查与白话讲解子 Agent
+├── rules/AGENTS.md                    # 轻量常驻规则
+├── lib/                               # 零依赖核心引擎
+│   ├── paths.mjs                      # 跨平台目录解析与原子 JSON 读写
+│   ├── settings.mjs                   # 审查模式与 BYOK 设置存储
+│   ├── transcript-parser.mjs          # 会话 transcript.jsonl 轮次与编辑提取
+│   ├── craft-analyzer.mjs             # 双轴静态体检（重复块检测 / 过度抽象检测 / Diff）
+│   ├── review-store.mjs               # Hook + Transcript + AI Review 状态融合与 ETag
+│   └── ai-reviewer.mjs                # BYOK LLM 调用、Schema 校验与本地兜底解释
+├── scripts/                           # Hook 入口、审查 CLI 与跨平台安装脚本
+├── sidecars/turn-lens/                # Antigravity Aux Pane 右侧栏后端与前端 UI
+└── tests/                             # 自动化测试套件
+```
+
+## License
+
+MIT
