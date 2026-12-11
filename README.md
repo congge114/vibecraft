@@ -25,6 +25,11 @@ VibeCraft 是一个面向 Google Antigravity 的开源一体化插件（零运�
 
 ## 快速安装
 
+```bash
+git clone https://github.com/congge114/vibecraft.git
+cd vibecraft
+```
+
 ### macOS / Linux
 ```bash
 sh ./scripts/install.sh

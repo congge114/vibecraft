@@ -2,6 +2,12 @@
   "name": "vibecraft",
   "displayName": "VibeCraft",
   "version": "0.1.0",
+  "author": {
+    "name": "congge114",
+    "url": "https://github.com/congge114"
+  },
+  "homepage": "https://github.com/congge114/vibecraft",
+  "repository": "https://github.com/congge114/vibecraft",
   "description": "Balanced AI coding craftsmanship skill (anti-duplication & anti-overengineering) plus a right-sidebar Turn Lens panel that reviews and explains every turn's code changes.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

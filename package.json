@@ -4,6 +4,11 @@
   "description": "Anti-duplication & anti-overengineering coding skill + Antigravity Turn Lens right-sidebar code change explainer plugin.",
   "type": "module",
   "license": "MIT",
+  "homepage": "https://github.com/congge114/vibecraft",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/congge114/vibecraft.git"
+  },
   "engines": {
     "node": ">=20.0.0"
   },
