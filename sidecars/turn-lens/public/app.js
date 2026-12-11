@@ -62,6 +62,8 @@
     reviewBusy: false,
     pollSeq: 0,
     openDiffKeys: new Set(),
+    closedDiffKeys: new Set(),
+    latestEditedTurnKey: '',
     autoByokTriggered: new Set(),
     toastTimer: null,
   };
@@ -241,11 +243,13 @@
     els.turnSelect.disabled = false;
     const reversed = [...state.turns].reverse();
     for (const turn of reversed) {
-      const filesTag = turn.files?.length ? ` · ${turn.files.length} 文件` : '';
+      const filesTag = turn.files?.length
+        ? ` · ${turn.files.length} 文件 (+${turn.totalAdded || 0}/-${turn.totalRemoved || 0})`
+        : ' · 无改动';
       const label = `第 ${turn.turnIndex} 轮${filesTag}`;
       els.turnSelect.append(el('option', { value: turn.turnKey, text: label }));
     }
-    els.turnSelect.value = state.selectedTurnKey || state.turns.at(-1).turnKey;
+    els.turnSelect.value = state.selectedTurnKey || state.latestEditedTurnKey || state.turns.at(-1).turnKey;
   }
 
   function renderHighlights(highlights) {
@@ -322,7 +326,8 @@
     els.filesCount.textContent = String(files.length);
     els.filesList.replaceChildren();
 
-    for (const file of files) {
+    for (let idx = 0; idx < files.length; idx += 1) {
+      const file = files[idx];
       const displayName = file.relPath || file.path || '未命名文件';
       const detailKey = `${turnKey}:${displayName}`;
       const note = fileNotes[file.relPath] || fileNotes[file.path] || '';
@@ -354,13 +359,19 @@
         renderDiffLines(file.diffText || file.diffPreview),
       ]);
 
+      const shouldOpen = state.openDiffKeys.has(detailKey) || (idx === 0 && !state.closedDiffKeys.has(detailKey));
       const details = el('details', {
         className: 'file-details',
-        open: state.openDiffKeys.has(detailKey),
+        open: shouldOpen,
       }, [summary, body]);
       details.addEventListener('toggle', () => {
-        if (details.open) state.openDiffKeys.add(detailKey);
-        else state.openDiffKeys.delete(detailKey);
+        if (details.open) {
+          state.openDiffKeys.add(detailKey);
+          state.closedDiffKeys.delete(detailKey);
+        } else {
+          state.openDiffKeys.delete(detailKey);
+          state.closedDiffKeys.add(detailKey);
+        }
       });
       els.filesList.append(details);
     }
@@ -439,16 +450,23 @@
       els.liveDot.classList.remove('stale');
       if (data.unchanged) return;
 
-      const prevLatest = state.turns.at(-1)?.turnKey || '';
-      const wasTrackingLatest = !state.selectedTurnKey || state.selectedTurnKey === prevLatest;
+      const prevAutoTarget = state.latestEditedTurnKey || state.turns.at(-1)?.turnKey || '';
+      const wasTrackingLatest = !state.selectedTurnKey || state.selectedTurnKey === prevAutoTarget;
 
       state.etag = data.etag || '';
       state.pluginRoot = data.pluginRoot || state.pluginRoot;
       state.settings = data.settings || state.settings;
       state.turns = Array.isArray(data.turns) ? data.turns : [];
 
+      const computedEditedKey =
+        data.latestEditedTurnKey ||
+        [...state.turns].reverse().find((t) => Array.isArray(t.files) && t.files.length > 0)?.turnKey ||
+        '';
+      state.latestEditedTurnKey = computedEditedKey;
+      const preferredKey = computedEditedKey || data.latestTurnKey || state.turns.at(-1)?.turnKey || '';
+
       if (wasTrackingLatest || !state.turns.some((t) => t.turnKey === state.selectedTurnKey)) {
-        state.selectedTurnKey = data.latestTurnKey || state.turns.at(-1)?.turnKey || '';
+        state.selectedTurnKey = preferredKey;
       }
 
       renderTurnSelect();

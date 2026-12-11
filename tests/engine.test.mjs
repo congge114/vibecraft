@@ -282,11 +282,12 @@ test('review-store + hook flow + save-review CLI integrate end-to-end', () => {
     }));
     assert.deepEqual(stopAgain, {});
 
-    // Stop hook should have synced the native Artifact markdown + metadata below Task Progress
+    // Stop hook should have synced the native Artifact markdown + userFacing metadata below Task Progress
     const artifactMd = readFileSync(join(brainDir, ARTIFACT_FILENAME), 'utf8');
     const artifactMeta = JSON.parse(readFileSync(join(brainDir, `${ARTIFACT_FILENAME}.metadata.json`), 'utf8'));
     assert.match(artifactMd, /新增轻量加法工具函数/);
     assert.match(artifactMeta.summary, /复用 95 \/ 克制 98/);
+    assert.equal(artifactMeta.userFacing, true);
 
     // PostInvocation hook should inject a zero-token inline user_markdown card once per saved review
     const postOut = JSON.parse(execFileSync(process.execPath, [join(PLUGIN_ROOT, 'scripts', 'hook.mjs'), 'PostInvocation'], {

@@ -1,4 +1,4 @@
-import { realpathSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -88,6 +88,7 @@ export function createTurnLensHandlers({
           workspaceRoot,
           turns: [],
           latestTurnKey: '',
+          latestEditedTurnKey: '',
           etag: 'empty',
           settings,
           pluginRoot: PLUGIN_ROOT,
@@ -114,6 +115,7 @@ export function createTurnLensHandlers({
         workspaceRoot: timeline.workspaceRoot || workspaceRoot,
         turns,
         latestTurnKey: timeline.latestTurnKey,
+        latestEditedTurnKey: timeline.latestEditedTurnKey || '',
         etag,
         settings,
         pluginRoot: PLUGIN_ROOT,
@@ -330,6 +332,25 @@ async function startSidecar() {
 
   console.log(`[vibecraft/turn-lens] starting sidecar (node ${process.version})`);
   await app.run();
+
+  // Auto-exit cleanly when plugin files are updated on disk so Antigravity's restart_policy respawns the new code.
+  const selfPath = fileURLToPath(import.meta.url);
+  const bootMtime = (() => {
+    try { return statSync(selfPath).mtimeMs; } catch { return 0; }
+  })();
+  if (bootMtime) {
+    const watcher = setInterval(async () => {
+      try {
+        if (statSync(selfPath).mtimeMs !== bootMtime) {
+          clearInterval(watcher);
+          console.log('[vibecraft/turn-lens] detected plugin update on disk, restarting sidecar...');
+          await app.close();
+          process.exit(0);
+        }
+      } catch {}
+    }, 4000);
+    watcher.unref?.();
+  }
 }
 
 function isDirectRun() {
