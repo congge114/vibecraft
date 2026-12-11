@@ -25,6 +25,7 @@ const INCLUDE_PATHS = [
   'plugin.json',
   'package.json',
   'hooks.json',
+  'mcp_config.json',
   'LICENSE',
   'README.md',
   'assets',

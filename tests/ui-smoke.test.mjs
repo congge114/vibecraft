@@ -1,9 +1,55 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { recordHookEdit } from '../lib/review-store.mjs';
 import { startStandaloneServer } from '../sidecars/turn-lens/main.mjs';
+
+test('Turn Lens MCP App serves the right-pane UI and refreshes the requested conversation', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vibecraft-mcp-'));
+  try {
+    const env = { ...process.env, ANTIGRAVITY_APP_DATA_DIR: dir, ANTIGRAVITY_CONVERSATION_ID: '' };
+    const conversationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const uri = 'ui://vibecraft/turn-lens.html';
+    recordHookEdit({
+      env,
+      conversationId,
+      cwd: dir,
+      toolCall: { name: 'edit_file', args: { Path: join(dir, 'sample.js'), Target: 'old()', Replacement: 'updated()' } },
+    });
+    const requests = [
+      ['initialize', { protocolVersion: '2025-11-25' }],
+      ['tools/list'],
+      ['resources/read', { uri }],
+      ['tools/call', { name: 'show_turn_review', arguments: { conversationId } }],
+      ['tools/call', { name: 'show_turn_review', arguments: {} }],
+      ['tools/call', { name: 'refresh_turn_review', arguments: { conversationId: '00000000-0000-0000-0000-000000000000' } }],
+      ['tools/call', { name: 'refresh_turn_review', arguments: { conversationId: '../invalid' } }],
+    ];
+    const entry = fileURLToPath(new URL('../scripts/turn-lens-mcp.mjs', import.meta.url));
+    const input = requests.map(([method, params], id) => JSON.stringify({ jsonrpc: '2.0', id, method, params })).join('\n');
+    const results = execFileSync(process.execPath, [entry], { env, input, encoding: 'utf8' })
+      .trim().split('\n').map(line => JSON.parse(line).result);
+
+    assert.ok(results[0].capabilities.resources);
+    assert.equal(results[1].tools[0]._meta.ui.resourceUri, uri);
+    assert.equal(results[1].tools[0]._meta['com.google.antigravity/ui'].entrypoints[0].type, 'aux_pane');
+    const [panel] = results[2].contents;
+    assert.equal(panel.mimeType, 'text/html;profile=mcp-app');
+    assert.match(panel.text, /ui\/initialize/);
+    assert.doesNotMatch(panel.text, /(?:src|href)="\/(preload\.js|app\.js|styles\.css|logo\.svg)"/);
+    assert.match(results[3].content[0].text, /1 个文件/);
+    assert.equal(results[3]._meta.timeline.turns[0].files[0].relPath, 'sample.js');
+    assert.match(results[4].content[0].text, /当前会话/);
+    assert.deepEqual(results[5]._meta.timeline.turns, []);
+    assert.equal(results[6].isError, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('Turn Lens standalone server serves UI assets, settings, timeline, and BYOK review', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'vibecraft-ui-'));

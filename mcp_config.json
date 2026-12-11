@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "turn_lens": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/scripts/turn-lens-mcp.mjs"],
+      "tools": {
+        "show_turn_review": { "eager": true }
+      }
+    }
+  }
+}

@@ -5,15 +5,16 @@
 VibeCraft 是一个面向 Google Antigravity 的开源一体化插件（零运行时第三方依赖，纯 Node.js ≥ 20），包含两大核心能力：
 
 1. **VibeCraft 编程工艺 Skill（`skills/vibecraft/SKILL.md` + `rules/AGENTS.md`）**
+   - **自动触发**：只要在对话中提及「审核」「代码审核」「检测代码」「代码检测」「审查代码」「检查代码」等指令即自动激活执行双轴代码审查。
    - **防粗暴堆积（Cohesion）**：识别 ≥2–3 处重复规则、平行分支样板与超长面条函数，引导 AI 抽离为内聚、扁平的纯函数或映射表，优先复用项目已有工具。
    - **防过度封装（Restraint）**：严禁为简单任务发明单实现 `AbstractBase*`、`Factory`、`StrategyRegistry`、`Manager`、透传空壳或未使用的“未来配置”。
    - **区分偶发相似与真实重复**：避免把语义无关的两个分支硬揉成一个充满布尔开关的怪物函数。
 
 2. **Turn Lens 免点开双通道 + 右侧栏插件（`sidecars/turn-lens/` + `hooks.json` + `agents/vibecraft-reviewer.md`）**
    - **免点开自动呈现**：
-     - **右侧「任务进度」下方原生 Artifacts 卡片**：每轮代码改动/审查完成后自动更新 `vibecraft-turn-review.md` 与摘要元数据，不用切 Sidecar 标签即可直接在右侧总览看到本轮结论与双轴评分。
+     - **右侧总览的「产物」入口**：每轮代码改动或审查完成后更新 `vibecraft-turn-review.md`，点击 `Vibecraft Turn Review` 可在右侧阅读完整结论。
      - **对话末尾零 Token 内联卡片**：通过官方 `PostInvocation` 钩子的 `metadata.user_markdown` 直接在对话流渲染精简改动解释与双轴红绿灯（`systemMessage` 留空，不占模型上下文 token），并附带一键跳转完整文档与右侧栏链接。
-   - **对话页右侧栏（Aux Pane）交互面板**：按轮次切换查看每轮改了哪些文件、增删行数、白话总结与模块拆解。
+   - **对话页右侧栏（Aux Pane）交互面板**：Antigravity 桌面版 2.34+ 中发送「在右栏打开 VibeCraft 改动解释」，即可打开原生标签页。标签页打开后自动刷新，支持切换轮次，查看改动摘要、双轴评分、文件和 Diff。也可从「总览 → 插件」打开，再点「加载当前会话」。
    - **双轴代码平衡仪表**：实时展示本轮的「复用与封装」与「简洁与克制」评分与红黄绿健康灯。
    - **三种审查驱动模式（右上角齿轮随时切换）**：
      - **默认 · 即时静态体检 + 手动点选解读（`manual`，零打扰）**：每轮结束零延迟输出静态双轴体检（免点开内联卡 + 右侧 Artifact 文档），绝不额外占用对话步骤；需要深度白话解释时点击按钮调用内置审查子 Agent（零 API Key）。
@@ -52,8 +53,8 @@ npm run uninstall:plugin
 - 技能：`vibecraft`
 - 审查子 Agent：`vibecraft-reviewer`
 - 规则：`rules/AGENTS.md`
-- 生命周期钩子：`hooks.json`（`PostToolUse` + `Stop`）
-- 对话页右侧栏面板：`改动解释`（`sidecar://vibecraft/turn-lens/`）
+- 生命周期钩子：`hooks.json`
+- 对话页右侧栏：`VibeCraft 改动解释`（`mcp_config.json`，桌面版 2.34+）
 
 ---
 

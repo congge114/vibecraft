@@ -13,6 +13,13 @@
         ]
       }
     ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook.mjs PreInvocation",
+        "timeout": 10
+      }
+    ],
     "PostInvocation": [
       {
         "type": "command",

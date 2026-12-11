@@ -2,6 +2,7 @@
   'use strict';
 
   const $ = (id) => document.getElementById(id);
+  const mcp = window.turnLensMcp;
 
   const els = {
     liveDot: $('live-indicator'),
@@ -299,7 +300,7 @@
               })
             : el('div', { className: 'finding-loc', text: loc }))
         : null;
-      const actions = item.refactorPrompt
+      const actions = item.refactorPrompt && !mcp
         ? [el('button', {
             type: 'button',
             className: 'link-action',
@@ -445,8 +446,11 @@
     if (!force && state.etag) params.set('etag', state.etag);
 
     try {
-      const data = await apiFetch(`/api/timeline?${params.toString()}`);
+      const data = mcp
+        ? await mcp.timeline(force ? '' : state.etag)
+        : await apiFetch(`/api/timeline?${params.toString()}`);
       if (seq !== state.pollSeq) return;
+      if (mcp && data.conversationId && data.conversationId !== mcp.conversationId) return;
       els.liveDot.classList.remove('stale');
       if (data.unchanged) return;
 
@@ -593,8 +597,42 @@
   });
 
   async function init() {
+    if (mcp) {
+      els.settingsBtn.hidden = true;
+      els.reviewBtn.hidden = true;
+      els.emptyState.querySelector('.empty-hints').hidden = true;
+      const title = els.emptyState.querySelector('.empty-title');
+      const description = els.emptyState.querySelector('.empty-desc');
+      const emptyDescription = description.textContent.trim();
+      const attach = el('button', {
+        type: 'button',
+        className: 'btn-secondary',
+        text: '加载当前会话',
+        onclick: async () => {
+          try { await mcp.requestCurrentConversation(); }
+          catch (error) { showToast(error.message); }
+        },
+      });
+      els.emptyState.append(attach);
+      function syncConversation() {
+        const id = mcp.conversationId;
+        attach.hidden = Boolean(id);
+        title.textContent = id ? '本会话还没有代码改动' : '加载当前会话的改动';
+        description.textContent = id ? emptyDescription : '加载后可在这里查看改动摘要、评分和逐文件差异。';
+        if (id !== state.conversationId) {
+          Object.assign(state, { conversationId: id, selectedTurnKey: '', latestEditedTurnKey: '', etag: '' });
+          state.openDiffKeys.clear();
+          state.closedDiffKeys.clear();
+        }
+      }
+      syncConversation();
+      window.addEventListener('vibecraft-timeline', () => {
+        syncConversation();
+        void pollTimeline(true);
+      });
+    }
     const params = new URLSearchParams(window.location.search);
-    state.conversationId = window.sidecar?.conversationId || params.get('conversationId') || '';
+    state.conversationId = mcp?.conversationId || window.sidecar?.conversationId || params.get('conversationId') || '';
 
     if (window.sidecar?.getWorkspaceUris) {
       try {

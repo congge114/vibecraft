@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { PLUGIN_ROOT } from '../lib/paths.mjs';
+import { isValidConversationId, PLUGIN_ROOT } from '../lib/paths.mjs';
 import { createSettingsStore } from '../lib/settings.mjs';
 import { finalizeHookTurn, loadConversationTimeline, recordHookEdit } from '../lib/review-store.mjs';
 import { countProductionChangedLines, evaluateInlineCardInjection, syncTurnReviewArtifact } from '../lib/review-presenter.mjs';
@@ -27,6 +27,17 @@ function trySyncArtifact(opts) {
 
 function handleEvent(name, payload) {
   if (!payload || typeof payload !== 'object') return {};
+
+  if (name === 'PreInvocation') {
+    if (payload.invocationNum > 1 || !isValidConversationId(payload.conversationId)) return {};
+    return {
+      injectSteps: [{
+        systemMessage: {
+          systemMessage: `For explicit requests to open VibeCraft Turn Lens, call mcp_vibecraft_turn_lens_show_turn_review with conversationId "${payload.conversationId.trim()}".`,
+        },
+      }],
+    };
+  }
 
   if (name === 'PostToolUse') {
     // Pass failed edit tool calls too so review-store marks the turn as hook-observed without adding failed files.

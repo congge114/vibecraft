@@ -1,11 +1,7 @@
 ---
 name: vibecraft
 description: >-
-  Balanced AI coding craftsmanship skill that prevents both crude copy-paste
-  code and over-engineered frameworks. Activate when writing, refactoring, or
-  reviewing code — especially when extracting repeated logic, reorganizing
-  messy modules, avoiding unnecessary abstractions/frameworks, or reviewing
-  and explaining a turn's code changes for the VibeCraft Turn Lens side pane.
+  只要用户提及「审核」「代码审核」「检测代码」「代码检测」「审查代码」「代码审查」「检查代码」「代码体检」「看看这段代码写得怎么样」「重构重复逻辑」「精简过度封装」或英文 review code / audit code / inspect code / check code quality 时立即调用。平衡 AI 编码工艺，防止粗暴复制粘贴堆积与过度设计造框架，并支持为 VibeCraft 右侧栏生成本轮改动白话解释与双轴体检报告。
 ---
 
 # VibeCraft：拒绝粗暴堆积，也拒绝乱造框架
