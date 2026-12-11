@@ -1,10 +1,10 @@
 {
   "name": "vibecraft",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "查看本地 Git 改动、双轴代码评分和逐文件差异。",
   "requires_local_executor": true,
   "skills": "./skills/",
-  "mcpServers": "./.mcp.json",
+  "mcpServers": "./codex-mcp.json",
   "interface": {
     "displayName": "VibeCraft",
     "shortDescription": "右栏 Git 改动审查",
