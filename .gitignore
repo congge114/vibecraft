@@ -1,0 +1,4 @@
+node_modules/
+.DS_Store
+.agy_codex_task.md
+*.log

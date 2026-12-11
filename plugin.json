@@ -1,0 +1,12 @@
+{
+  "name": "vibecraft",
+  "displayName": "VibeCraft",
+  "version": "0.1.0",
+  "description": "Balanced AI coding craftsmanship skill (anti-duplication & anti-overengineering) plus a right-sidebar Turn Lens panel that reviews and explains every turn's code changes.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "按照 VibeCraft 规范重构这段重复且偏复杂的代码",
+    "审查并解释这一轮的代码改动，检查是否有重复逻辑或过度封装",
+    "帮我实现新功能，保持逻辑复用清晰且不要过度设计框架"
+  ]
+}
