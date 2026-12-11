@@ -9,8 +9,11 @@ VibeCraft 是一个面向 Google Antigravity 的开源一体化插件（零运�
    - **防过度封装（Restraint）**：严禁为简单任务发明单实现 `AbstractBase*`、`Factory`、`StrategyRegistry`、`Manager`、透传空壳或未使用的“未来配置”。
    - **区分偶发相似与真实重复**：避免把语义无关的两个分支硬揉成一个充满布尔开关的怪物函数。
 
-2. **Turn Lens 右侧栏插件（`sidecars/turn-lens/` + `hooks.json` + `agents/vibecraft-reviewer.md`）**
-   - **对话页右侧栏（Aux Pane）原生展示**：按轮次切换查看每轮改了哪些文件、增删行数、白话总结与模块拆解。
+2. **Turn Lens 免点开双通道 + 右侧栏插件（`sidecars/turn-lens/` + `hooks.json` + `agents/vibecraft-reviewer.md`）**
+   - **免点开自动呈现**：
+     - **右侧「任务进度」下方原生 Artifacts 卡片**：每轮代码改动/审查完成后自动更新 `vibecraft-turn-review.md` 与摘要元数据，不用切 Sidecar 标签即可直接在右侧总览看到本轮结论与双轴评分。
+     - **对话末尾零 Token 内联卡片**：通过官方 `PostInvocation` 钩子的 `metadata.user_markdown` 直接在对话流渲染精简改动解释与双轴红绿灯（`systemMessage` 留空，不占模型上下文 token），并附带一键跳转完整文档与右侧栏链接。
+   - **对话页右侧栏（Aux Pane）交互面板**：按轮次切换查看每轮改了哪些文件、增删行数、白话总结与模块拆解。
    - **双轴代码平衡仪表**：实时展示本轮的「复用与封装」与「简洁与克制」评分与红黄绿健康灯。
    - **双模 AI 审查驱动**：
      - **默认 · 内置审查子 Agent（零 API Key）**：通过 `PostToolUse` + `Stop` 钩子自动记录本轮改动，并在有实质代码变动时自动（或手动点选）调用轻量只读子 Agent `vibecraft-reviewer` 写入白话解释与坏味道证据。
@@ -77,6 +80,7 @@ vibecraft/
 │   ├── transcript-parser.mjs          # 会话 transcript.jsonl 轮次与编辑提取
 │   ├── craft-analyzer.mjs             # 双轴静态体检（重复块检测 / 过度抽象检测 / Diff）
 │   ├── review-store.mjs               # Hook + Transcript + AI Review 状态融合与 ETag
+│   ├── review-presenter.mjs           # 原生 Artifact 文档同步与零 Token 内联卡片渲染
 │   └── ai-reviewer.mjs                # BYOK LLM 调用、Schema 校验与本地兜底解释
 ├── scripts/                           # Hook 入口、审查 CLI 与跨平台安装脚本
 ├── sidecars/turn-lens/                # Antigravity Aux Pane 右侧栏后端与前端 UI

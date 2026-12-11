@@ -2,9 +2,11 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { normalizeRelPath } from '../lib/paths.mjs';
+import { createSettingsStore } from '../lib/settings.mjs';
 import { analyzeTurnCraft } from '../lib/craft-analyzer.mjs';
 import { loadConversationTimeline, saveTurnReview } from '../lib/review-store.mjs';
 import { buildLocalFallbackReview } from '../lib/ai-reviewer.mjs';
+import { syncTurnReviewArtifact } from '../lib/review-presenter.mjs';
 
 function parseArgs(argv) {
   const args = { _: [] };
@@ -114,6 +116,18 @@ async function main() {
       review: parsed,
       source,
     });
+    let artifactPath = '';
+    if (createSettingsStore().get().syncArtifactCard) {
+      const timeline = loadConversationTimeline({ conversationId, artifactDirectoryPath });
+      const richTurn = timeline.turns.find((t) => t.turnKey === turnKey) || timeline.turns.at(-1);
+      const synced = syncTurnReviewArtifact({
+        conversationId,
+        artifactDirectoryPath,
+        turn: richTurn,
+        allTurns: timeline.turns,
+      });
+      artifactPath = synced?.artifactPath || '';
+    }
     printJson({
       ok: true,
       turnKey: saved.turnKey,
@@ -123,6 +137,7 @@ async function main() {
       cohesionScore: saved.craftVerdict?.cohesionScore,
       restraintScore: saved.craftVerdict?.restraintScore,
       findingsCount: Array.isArray(saved.findings) ? saved.findings.length : 0,
+      artifactPath,
     });
     return;
   }

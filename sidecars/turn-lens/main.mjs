@@ -6,6 +6,7 @@ import { isValidConversationId, PLUGIN_ROOT, uriToFsPath } from '../../lib/paths
 import { createSettingsStore } from '../../lib/settings.mjs';
 import { loadConversationTimeline, saveTurnReview } from '../../lib/review-store.mjs';
 import { buildLocalFallbackReview, requestByokReview } from '../../lib/ai-reviewer.mjs';
+import { syncTurnReviewArtifact } from '../../lib/review-presenter.mjs';
 
 const CSP = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'none'; child-src 'none'";
 
@@ -142,13 +143,19 @@ export function createTurnLensHandlers({
       const task = (async () => {
         const settings = settingsStore.get();
         const generated = await requestByokReview({ turn, settings, fetchImpl });
-        return saveTurnReview({
+        const saved = saveTurnReview({
           conversationId,
           turnKey: turn.turnKey,
           review: generated,
           source: 'byok',
           env,
         });
+        if (settings.syncArtifactCard) {
+          const updated = loadConversationTimeline({ conversationId, workspaceRoot, env });
+          const richTurn = updated.turns.find((t) => t.turnKey === turn.turnKey) || turn;
+          syncTurnReviewArtifact({ conversationId, turn: richTurn, allTurns: updated.turns, env });
+        }
+        return saved;
       })();
 
       inflightReviews.set(inflightKey, task);

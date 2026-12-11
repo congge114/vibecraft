@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -11,6 +11,7 @@ import { cleanUserText, extractToolEdits, parseTranscriptTurns } from '../lib/tr
 import { analyzeTurnCraft } from '../lib/craft-analyzer.mjs';
 import { finalizeHookTurn, loadConversationTimeline, recordHookEdit, saveTurnReview } from '../lib/review-store.mjs';
 import { buildLocalFallbackReview, normalizeReviewPayload, requestByokReview } from '../lib/ai-reviewer.mjs';
+import { ARTIFACT_FILENAME } from '../lib/review-presenter.mjs';
 
 function makeTempDir(prefix = 'vibecraft-test-') {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -266,6 +267,38 @@ test('review-store + hook flow + save-review CLI integrate end-to-end', () => {
       encoding: 'utf8',
     }));
     assert.deepEqual(stopAgain, {});
+
+    // Stop hook should have synced the native Artifact markdown + metadata below Task Progress
+    const artifactMd = readFileSync(join(brainDir, ARTIFACT_FILENAME), 'utf8');
+    const artifactMeta = JSON.parse(readFileSync(join(brainDir, `${ARTIFACT_FILENAME}.metadata.json`), 'utf8'));
+    assert.match(artifactMd, /新增轻量加法工具函数/);
+    assert.match(artifactMeta.summary, /复用 95 \/ 克制 98/);
+
+    // PostInvocation hook should inject a zero-token inline user_markdown card once per saved review
+    const postOut = JSON.parse(execFileSync(process.execPath, [join(PLUGIN_ROOT, 'scripts', 'hook.mjs'), 'PostInvocation'], {
+      input: JSON.stringify({
+        conversationId: convId,
+        artifactDirectoryPath: brainDir,
+        cwd: repoDir,
+      }),
+      env,
+      encoding: 'utf8',
+    }));
+    assert.equal(postOut.injectSteps?.length, 1);
+    assert.equal(postOut.injectSteps[0].systemMessage.systemMessage, '');
+    assert.match(postOut.injectSteps[0].systemMessage.metadata.user_markdown, /新增轻量加法工具函数/);
+
+    // Calling PostInvocation again for the same review must NOT spam duplicate inline cards
+    const postAgain = JSON.parse(execFileSync(process.execPath, [join(PLUGIN_ROOT, 'scripts', 'hook.mjs'), 'PostInvocation'], {
+      input: JSON.stringify({
+        conversationId: convId,
+        artifactDirectoryPath: brainDir,
+        cwd: repoDir,
+      }),
+      env,
+      encoding: 'utf8',
+    }));
+    assert.deepEqual(postAgain, {});
 
     const timeline = loadConversationTimeline({ conversationId: convId, workspaceRoot: repoDir, artifactDirectoryPath: brainDir, env });
     assert.equal(timeline.turns.length, 1);

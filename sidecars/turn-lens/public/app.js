@@ -40,6 +40,8 @@
     dialogCloseBtn: $('dialog-close-btn'),
     dialogCancelBtn: $('dialog-cancel-btn'),
     minLinesInput: $('min-lines-input'),
+    syncArtifactCheck: $('sync-artifact-check'),
+    inlineSummaryCheck: $('inline-summary-check'),
     aiProvider: $('ai-provider'),
     aiBaseUrl: $('ai-base-url'),
     aiModel: $('ai-model'),
@@ -418,6 +420,8 @@
     const s = state.settings || {
       reviewMode: 'auto-agent',
       minChangedLinesForAuto: 6,
+      syncArtifactCard: true,
+      inlineSummaryCard: true,
       aiProvider: 'openai',
       aiBaseUrl: '',
       aiModel: '',
@@ -428,6 +432,8 @@
       radio.checked = radio.value === s.reviewMode;
     }
     els.minLinesInput.value = String(s.minChangedLinesForAuto ?? 6);
+    els.syncArtifactCheck.checked = s.syncArtifactCard !== false;
+    els.inlineSummaryCheck.checked = s.inlineSummaryCard !== false;
     els.aiProvider.value = s.aiProvider || 'openai';
     els.aiBaseUrl.value = s.aiBaseUrl || '';
     els.aiModel.value = s.aiModel || '';
@@ -499,6 +505,8 @@
     const patch = {
       reviewMode: modeInput ? modeInput.value : 'auto-agent',
       minChangedLinesForAuto: Number(els.minLinesInput.value || 6),
+      syncArtifactCard: els.syncArtifactCheck.checked,
+      inlineSummaryCard: els.inlineSummaryCheck.checked,
       aiProvider: els.aiProvider.value,
       aiBaseUrl: els.aiBaseUrl.value.trim(),
       aiModel: els.aiModel.value.trim(),

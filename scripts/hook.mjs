@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { PLUGIN_ROOT } from '../lib/paths.mjs';
 import { createSettingsStore } from '../lib/settings.mjs';
-import { finalizeHookTurn, recordHookEdit } from '../lib/review-store.mjs';
+import { finalizeHookTurn, loadConversationTimeline, recordHookEdit } from '../lib/review-store.mjs';
+import { evaluateInlineCardInjection, syncTurnReviewArtifact } from '../lib/review-presenter.mjs';
 
 const eventName = process.argv[2] || 'PostToolUse';
 
@@ -22,10 +23,65 @@ function handleEvent(name, payload) {
     return {};
   }
 
+  if (name === 'PostInvocation') {
+    const settings = createSettingsStore().get();
+    if (!settings.syncArtifactCard && !settings.inlineSummaryCard) return {};
+    const timeline = loadConversationTimeline({
+      conversationId: payload.conversationId,
+      artifactDirectoryPath: payload.artifactDirectoryPath,
+      workspaceRoot: payload.cwd || payload.workspacePaths?.[0] || '',
+    });
+    const latestEdited = [...(timeline.turns || [])].reverse().find((t) => Array.isArray(t.files) && t.files.length > 0);
+    if (!latestEdited) return {};
+    if (settings.syncArtifactCard) {
+      syncTurnReviewArtifact({
+        conversationId: payload.conversationId,
+        artifactDirectoryPath: payload.artifactDirectoryPath,
+        turn: latestEdited,
+        allTurns: timeline.turns,
+      });
+    }
+    const inline = evaluateInlineCardInjection({
+      conversationId: payload.conversationId,
+      artifactDirectoryPath: payload.artifactDirectoryPath,
+      transcriptPath: payload.transcriptPath,
+      timeline,
+      settings,
+    });
+    if (!inline?.markdown) return {};
+    return {
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: '',
+            metadata: {
+              user_markdown: inline.markdown,
+            },
+          },
+        },
+      ],
+    };
+  }
+
   if (name === 'Stop') {
     const { turn, hasReview } = finalizeHookTurn(payload);
     if (!turn || !Array.isArray(turn.files) || turn.files.length === 0) {
       return {};
+    }
+    const settings = createSettingsStore().get();
+    if (settings.syncArtifactCard) {
+      const timeline = loadConversationTimeline({
+        conversationId: payload.conversationId,
+        artifactDirectoryPath: payload.artifactDirectoryPath,
+        workspaceRoot: payload.cwd || payload.workspacePaths?.[0] || '',
+      });
+      const richTurn = timeline.turns.find((t) => t.turnKey === turn.turnKey) || turn;
+      syncTurnReviewArtifact({
+        conversationId: payload.conversationId,
+        artifactDirectoryPath: payload.artifactDirectoryPath,
+        turn: richTurn,
+        allTurns: timeline.turns,
+      });
     }
     if (hasReview || payload.continuationActive === true) {
       return {};
@@ -33,8 +89,6 @@ function handleEvent(name, payload) {
     if (payload.terminationReason && payload.terminationReason !== 'NO_TOOL_CALL') {
       return {};
     }
-
-    const settings = createSettingsStore().get();
     if (settings.reviewMode !== 'auto-agent') {
       return {};
     }

@@ -165,6 +165,18 @@
           <input id="min-lines-input" name="minChangedLinesForAuto" type="number" min="0" max="500" step="1" class="text-input compact-num">
         </div>
 
+        <fieldset class="field-group">
+          <legend class="field-legend">免点开展示通道</legend>
+          <label class="check-row">
+            <input id="sync-artifact-check" type="checkbox" checked>
+            <span>在右侧「任务进度」下方同步更新改动解释文档（vibecraft-turn-review.md）</span>
+          </label>
+          <label class="check-row">
+            <input id="inline-summary-check" type="checkbox" checked>
+            <span>在对话末尾自动内联精简改动解释卡片（对模型不可见，0 token 消耗）</span>
+          </label>
+        </fieldset>
+
         <details class="byok-details">
           <summary class="byok-summary">可选：配置外置静默模型（OpenAI / Gemini / Anthropic / Ollama）</summary>
           <div class="byok-fields">
