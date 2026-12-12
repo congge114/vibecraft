@@ -92,7 +92,7 @@ codex plugin add vibecraft@vibecraft-local
 2. 也可在对话中直接让 Codex 调用工具，例如发送「用 VibeCraft 查看当前项目的 Git 改动」。
 3. 面板内支持直接发起 **只读工作区审查**（MCP 工具 `start_workspace_audit` / `get_workspace_audit`，底层运行 `codex exec --sandbox read-only --ephemeral`），并一键「复制重构指令」或「复制结果」。
 
-#### 方式 B：Windows 桌面右栏（0.3.1）
+#### 方式 B：Windows 桌面右栏（0.3.2）
 
 适用于 Microsoft Store 版 Codex。需 Windows PowerShell 和 Node.js 22+，可使用 Codex 自带的 Node.js。解压完整源码后在仓库根目录运行：
 
