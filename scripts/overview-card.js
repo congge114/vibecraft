@@ -415,7 +415,8 @@ function syncTurnHeader(turnHeader, conversationId, review, update, selectedTurn
   const [statusPill, sourceBadge, turnSelect] = turnHeader.children;
   const turnsSig = JSON.stringify([conversationId, review?.turns]);
   if (turnSelect.dataset.signature !== turnsSig) {
-    turnSelect.replaceChildren(...(review?.turns || []).map(({ turnKey, turnIndex, fileCount }) => new Option(
+    turnSelect.replaceChildren(...(review?.turns || []).map(({ turnKey, turnIndex, fileCount, savedAt }) => new Option(
+      savedAt ? `${turnIndex ? '第 ' + turnIndex + ' 轮' : '本地变化'} · ${new Date(savedAt).toLocaleString()}` :
       turnKey === 'workspace' ? `工作区 · ${fileCount} 文件` : turnKey === 'snapshot' ? '文件快照' : turnKey === 'recent' ? '最近提交' : fileCount ? `第 ${turnIndex} 轮 · ${fileCount} 文件` : `第 ${turnIndex} 轮`,
       turnKey,
     )));
@@ -437,6 +438,8 @@ function syncTurnHeader(turnHeader, conversationId, review, update, selectedTurn
 
 function renderSummaryBody(turnBody, review, expanded, update) {
   if (update?.context) turnBody.append(element('p', update.context, 'muted'));
+  const timestamp = review?.turns?.find(t => t.turnKey === review.turnKey)?.savedAt;
+  if (timestamp) turnBody.append(element('p', '本地记录 · ' + new Date(timestamp).toLocaleString(), 'muted'));
   if (!review) {
     const message = update?.codex && !update.canAudit ? '未找到本地会话目录。请打开本地对话，或在 projects.json 中登记项目。' : '尚未检测到可展示的文件改动。';
     turnBody.append(element('p', update?.emptyMessage || message, 'muted'));
@@ -455,7 +458,7 @@ function renderSummaryBody(turnBody, review, expanded, update) {
   meters.append(renderMeter('复用与封装', review.cohesionScore), renderMeter('简洁与克制', review.restraintScore));
   const meta = element('div', null, 'row');
   meta.append(
-    element('span', review.turnKey === 'recent' ? '仓库最近提交' : review.turnKey === 'workspace' ? `工作区 · ${review.fileCount} 个文件` : `第 ${review.turnIndex} 轮 · ${review.fileCount} 个文件`, 'muted'),
+    element('span', review.turnIndex === 0 ? '本地变化' : review.turnKey === 'recent' ? '仓库最近提交' : review.turnKey === 'workspace' ? `工作区 · ${review.fileCount} 个文件` : `第 ${review.turnIndex} 轮 · ${review.fileCount} 个文件`, 'muted'),
     element('span', `+${review.addedLines}`, 'good'),
     element('span', `-${review.removedLines}`, 'refactor'),
   );

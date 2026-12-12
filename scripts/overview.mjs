@@ -89,7 +89,7 @@ export function buildOverviewPayload(timeline, selectedTurnKey = '') {
     summary: toPlainSummary(isAI ? (review.summary || turn.assistantSummary) : (turn.assistantSummary || review.summary)),
     addedLines: turn.totalAdded || 0,
     removedLines: turn.totalRemoved || 0,
-    turns: edited.slice(-12).reverse().map(({ turnKey, turnIndex, files }) => ({ turnKey, turnIndex, fileCount: files.length })),
+    turns: edited.slice(-12).reverse().map(({ turnKey, turnIndex, files, savedAt }) => ({ turnKey, turnIndex, fileCount: files.length, ...(savedAt && { savedAt }) })),
     notes: [verdict.cohesionNote && `复用 · ${verdict.cohesionNote}`, verdict.restraintNote && `克制 · ${verdict.restraintNote}`].filter(Boolean),
     highlights: isAI ? (review.changeHighlights || []).map(item => ({
       title: item.title,

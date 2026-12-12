@@ -30,7 +30,7 @@ for (const path of projects) {
 const states = new Map();
 async function refresh(state, threadId, manual) {
   const session = await identifySession(threadId, state.lookup).catch(() => null);
-  if (session) return sessionTimeline(session, state.tracker);
+  if (session) return sessionTimeline(session, state.tracker, join(home, 'history'));
   if (manual) return { ...await loadCodexWorkspaceReview(manual), context: '已登记项目 · ' + basename(manual) };
   return { turns: [] };
 }
