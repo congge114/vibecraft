@@ -1,6 +1,7 @@
-// Runs in the Antigravity renderer. Keep the payload as plain text in the DOM.
+// Runs in the desktop renderer. Keep the payload as plain text in the DOM.
 
 function currentConversationId() {
+  if (location.protocol === 'app:') return document.title;
   const parts = location.pathname.split('/');
   return parts[1] === 'c' ? parts[2] : '';
 }
@@ -52,6 +53,25 @@ function cardStyles() {
   ].join('\n');
 }
 
+async function copyTextToClipboard(text) {
+  const value = String(text ?? '');
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(value);
+      return;
+    } catch { /* Fallback to execCommand in app:// Electron windows. */ }
+  }
+  const area = document.createElement('textarea');
+  area.value = value;
+  area.setAttribute('readonly', '');
+  area.style.cssText = 'position:fixed;inset:-9999px;opacity:0';
+  document.body.append(area);
+  area.select();
+  const ok = document.execCommand?.('copy');
+  area.remove();
+  if (!ok) throw new Error('copy failed');
+}
+
 function copyButton(label, value) {
   const node = element('button', label);
   node.type = 'button';
@@ -59,7 +79,7 @@ function copyButton(label, value) {
   node.onclick = async event => {
     if (!event.isTrusted) return;
     try {
-      await navigator.clipboard.writeText(value());
+      await copyTextToClipboard(value());
       node.textContent = '已复制';
     } catch {
       node.textContent = '复制失败';
@@ -111,6 +131,9 @@ function renderOutput(output, message) {
 }
 
 function findOverviewHost(panel) {
+  if (panel.hasAttribute('data-summary-panel-variant')) {
+    return panel.querySelector('header')?.closest('section')?.parentElement || panel;
+  }
   const row = panel.querySelector('[data-testid^="overview-panel-row-"]');
   for (let node = row?.parentElement; node && node !== panel; node = node.parentElement) {
     if (/^(auto|scroll|overlay)$/.test(getComputedStyle(node).overflowY)) return node;
@@ -251,7 +274,7 @@ function mountWorkspaceForm(card, formSlot, conversationId) {
 }
 
 function updateWorkspaceForm(card, view, formSlot, conversationId, review, update, pending) {
-  if (!update) {
+  if (!update || (update.codex && !update.canAudit && !update.workspace)) {
     formSlot.hidden = true;
     return;
   }
@@ -262,7 +285,7 @@ function updateWorkspaceForm(card, view, formSlot, conversationId, review, updat
   const submitBtn = formSlot.querySelector('[data-role="review-submit"]');
   const outputBox = formSlot.querySelector('[data-role="review-output"]');
   const wsState = update.workspace;
-  const autoOpen = String(!review || Boolean(wsState?.busy || wsState?.message || pending.reviewRequest));
+  const autoOpen = String(update.codex || !review || Boolean(wsState?.busy || wsState?.message || pending.reviewRequest));
   if (formSlot.dataset.autoOpen !== autoOpen) {
     formSlot.open = autoOpen === 'true' || formSlot.dataset.userOpen === 'true' || formSlot.contains(view.activeElement);
     formSlot.dataset.autoOpen = autoOpen;
@@ -272,7 +295,7 @@ function updateWorkspaceForm(card, view, formSlot, conversationId, review, updat
   const elapsedSec = wsState?.busy && wsState?.startedAt ? Math.max(0, Math.floor((Date.now() - wsState.startedAt) / 1000)) : 0;
   let nextMsg = wsState?.message || '';
   if (pending.clearWorkspaceReview) nextMsg = '';
-  else if (wsState?.busy) nextMsg = `AGY 正在审查${modeLabel || '工作区'}${elapsedSec >= 2 ? `（已用 ${elapsedSec}s）` : ''}…`;
+  else if (wsState?.busy) nextMsg = `${update.codex ? 'Codex' : 'AGY'} 正在审查${modeLabel || '工作区'}${elapsedSec >= 2 ? `（已用 ${elapsedSec}s）` : ''}…`;
   else if (pending.reviewRequest) nextMsg = '正在提交…';
 
   if (outputBox.message !== nextMsg) {
@@ -377,9 +400,9 @@ function syncTurnHeader(turnHeader, conversationId, review, update, selectedTurn
   sourceBadge.className = 'pill muted';
 }
 
-function renderSummaryBody(turnBody, review, expanded) {
+function renderSummaryBody(turnBody, review, expanded, update) {
   if (!review) {
-    turnBody.append(element('p', '本会话暂无代码改动。', 'muted'));
+    turnBody.append(element('p', update?.codex && !update.canAudit ? '当前对话未关联已登记的 Git 项目。' : '本会话暂无代码改动。', 'muted'));
     return;
   }
   if (review.userPrompt) {
@@ -394,7 +417,7 @@ function renderSummaryBody(turnBody, review, expanded) {
   meters.append(renderMeter('复用与封装', review.cohesionScore), renderMeter('简洁与克制', review.restraintScore));
   const meta = element('div', null, 'row');
   meta.append(
-    element('span', `第 ${review.turnIndex} 轮 · ${review.fileCount} 个文件`, 'muted'),
+    element('span', review.turnKey === 'workspace' ? `工作区 · ${review.fileCount} 个文件` : `第 ${review.turnIndex} 轮 · ${review.fileCount} 个文件`, 'muted'),
     element('span', `+${review.addedLines}`, 'good'),
     element('span', `-${review.removedLines}`, 'refactor'),
   );
@@ -402,7 +425,13 @@ function renderSummaryBody(turnBody, review, expanded) {
 
   if (review.findings.length) {
     const section = element('section', null, 'stack');
-    section.append(element('h4', `审查建议 · ${review.findings.length}`), ...review.findings.map(renderFindingCard));
+    const titleRow = element('div', null, 'row');
+    titleRow.append(element('h4', `审查建议 · ${review.findings.length}`));
+    const prompts = review.findings.map(item => item.refactorPrompt).filter(Boolean);
+    if (prompts.length > 1) {
+      titleRow.append(copyButton('复制全部指令', () => prompts.map((p, idx) => `${idx + 1}. ${p}`).join('\n')));
+    }
+    section.append(titleRow, ...review.findings.map(renderFindingCard));
     turnBody.append(section);
   }
 
@@ -438,7 +467,7 @@ function updateSummarySlot(card, summarySlot, conversationId, review, update, sa
   const turnBody = turnHeader.nextElementSibling;
   syncTurnHeader(turnHeader, conversationId, review, update, selectedTurnKey);
 
-  const summarySig = JSON.stringify([conversationId, review]);
+  const summarySig = JSON.stringify([conversationId, review, update?.canAudit]);
   if (card.dataset.summarySignature === summarySig) return;
   const expanded = new Map();
   if (sameConversation && turnBody.dataset.turnKey === review?.turnKey) {
@@ -448,30 +477,30 @@ function updateSummarySlot(card, summarySlot, conversationId, review, update, sa
   }
   turnBody.replaceChildren();
   turnBody.dataset.turnKey = review?.turnKey || '';
-  renderSummaryBody(turnBody, review, expanded);
+  renderSummaryBody(turnBody, review, expanded, update);
   card.dataset.summarySignature = summarySig;
 }
 
 function updateFooterSlot(card, updateSlot, update) {
-  const updateSig = update ? JSON.stringify([update.message, update.busy, update.tag]) : 'none';
+  const updateSig = update && !update.hideUpdates ? JSON.stringify([update.codex, update.message, update.busy, update.tag]) : 'none';
   if (card.dataset.updateSignature === updateSig) return;
   updateSlot.replaceChildren();
   card.dataset.updateSignature = updateSig;
-  if (!update) return;
+  if (!update || update.hideUpdates) return;
 
   const controls = element('div', null, 'update-row');
-  const status = element('span', update.message, 'muted');
+  const status = element('span', update.message || '', 'muted');
   status.setAttribute('role', 'status');
   function actionButton(label, request) {
     const node = element('button', label);
     node.type = 'button';
-    node.disabled = update.busy;
+    node.disabled = Boolean(update.busy);
     node.addEventListener('click', event => {
       if (!event.isTrusted) return;
       if (request === 'install' && node.dataset.confirm !== 'yes') {
         node.dataset.confirm = 'yes';
         node.textContent = `确认安装 ${update.tag}`;
-        status.textContent = '将更新本机已安装的 VibeCraft 插件。';
+        status.textContent = update.codex ? '将更新本机 Codex 的 VibeCraft 运行时。' : '将更新本机已安装的 VibeCraft 插件。';
         return;
       }
       card.dataset.updateAction = request === 'install' ? `install:${update.tag}` : request;
@@ -503,7 +532,16 @@ function ensureConversationObserver() {
 }
 
 export function renderOverviewCard(conversationId, review, update) {
-  const panel = document.querySelector('[data-testid="overview-panel"]');
+  const panel = update?.codex
+    ? document.querySelector('[data-summary-panel-variant="summary"]')
+    : document.querySelector('[data-testid="overview-panel"]');
+  if (update?.codex && update.project) {
+    const project = panel?.querySelector('header')?.closest('section')?.innerText.split('\n');
+    if (!project?.some(line => line.split(' · ')[0] === update.project)) {
+      document.querySelector('[data-vibecraft-overview]')?.remove();
+      return { rendered: false };
+    }
+  }
   if (conversationId !== currentConversationId() || !panel || (!review && !update)) {
     document.querySelector('[data-vibecraft-overview]')?.remove();
     globalThis.__vibecraftOverviewObserver?.disconnect();
@@ -529,7 +567,17 @@ export function renderOverviewCard(conversationId, review, update) {
 
   updateWorkspaceForm(card, view, view.querySelector('[data-slot="form"]'), conversationId, review, update, pending);
   updateSummarySlot(card, view.querySelector('[data-slot="summary"]'), conversationId, review, update, sameConversation, pending.selectedTurnKey);
-  updateFooterSlot(card, view.querySelector('[data-slot="updates"]'), update);
+  if (update?.codex) {
+    const form = view.querySelector('[data-slot="form"]');
+    const summary = view.querySelector('[data-slot="summary"]');
+    if (form.nextElementSibling !== summary) {
+      form.style.marginBottom = '10px';
+      view.insertBefore(form, summary);
+    }
+  }
+  const updateSlot = view.querySelector('[data-slot="updates"]');
+  updateSlot.hidden = Boolean(update?.hideUpdates);
+  updateFooterSlot(card, updateSlot, update);
 
   card.dataset.conversationId = conversationId;
   ensureConversationObserver();
@@ -540,6 +588,7 @@ const SERIALIZED_HELPERS = [
   currentConversationId,
   element,
   cardStyles,
+  copyTextToClipboard,
   copyButton,
   appendInline,
   renderOutput,

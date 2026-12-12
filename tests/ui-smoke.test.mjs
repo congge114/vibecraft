@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { runCodexWorkspaceAudit } from '../scripts/codex-workspace-audit.mjs';
 import { fileURLToPath } from 'node:url';
 import { recordHookEdit } from '../lib/review-store.mjs';
 import { startStandaloneServer } from '../sidecars/turn-lens/main.mjs';
@@ -113,6 +114,17 @@ test('Overview selects stable updates and only installs the checked tag and vers
     assert.match(await installOverviewUpdate(release, options), /已安装 v0.10.0/);
     assert.equal(installs, 1);
     assert.match((await checkOverviewUpdate(options)).message, /已是最新版本/);
+
+    // Verify codex-runtime update mode works without agy CLI
+    const codexTarget = mkdtempSync(join(tmpdir(), 'vibecraft-codex-upd-'));
+    try {
+      writeFileSync(join(codexTarget, 'plugin.json'), manifest('0.9.0'));
+      const codexRes = await installOverviewUpdate(release, { command, target: codexTarget, mode: 'codex-runtime' });
+      assert.match(codexRes, /已更新至 v0.10.0/);
+      assert.equal(installs, 1, 'codex-runtime mode must not call agy install');
+    } finally {
+      rmSync(codexTarget, { recursive: true, force: true });
+    }
   } finally {
     rmSync(target, { recursive: true, force: true });
   }
@@ -216,6 +228,30 @@ test('Turn Lens MCP App serves the right-pane UI and refreshes the requested con
   }
 });
 
+test('Codex workspace audits run the Codex CLI read-only and return its final report', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vibecraft-codex-cli-'));
+  try {
+    const prompts = [];
+    writeFileSync(join(dir, 'refund.js'), 'export const refund = () => 0;');
+    const command = async (bin, args) => {
+      assert.match(bin, /(?:^|[\\/])codex(?:\.exe)?$/);
+      assert.equal(args[args.indexOf('--sandbox') + 1], 'read-only');
+      assert.ok(args.includes('--ephemeral'));
+      prompts.push(args.at(-1));
+      writeFileSync(args[args.indexOf('--output-last-message') + 1], '完整报告');
+    };
+    for (const [mode, text] of [['all', ''], ['file', 'refund.js'], ['business', '如何退款？']]) {
+      assert.equal(await runCodexWorkspaceAudit(dir, { mode, text }, command), '完整报告');
+    }
+    assert.match(prompts[0], /整个项目/);
+    assert.match(prompts[1], /refund\.js/);
+    assert.match(prompts[2], /如何退款/);
+    await assert.rejects(runCodexWorkspaceAudit(dir, { mode: 'file', text: '../outside.js' }, command), /项目内的文件/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('Codex thread entrypoint reviews a local Git workspace and detects later edits', () => {
   const cwd = mkdtempSync(join(tmpdir(), 'vibecraft-codex-'));
   try {
@@ -235,6 +271,16 @@ test('Codex thread entrypoint reviews a local Git workspace and detects later ed
       ['tools/call', { name: 'show_workspace_review', arguments: { workspaceRoot: cwd } }],
     ]);
     assert.deepEqual(catalog.tools[0]._meta['openai/ui'].entrypoints, [{ type: 'thread' }]);
+    const auditTools = catalog.tools.filter(tool => /workspace_audit$/.test(tool.name));
+    assert.equal(auditTools.length, 2);
+    for (const tool of auditTools) assert.deepEqual(tool._meta.ui.visibility, ['app']);
+    const [panel, expired] = invoke([
+      ['resources/read', { uri: catalog.tools[0]._meta.ui.resourceUri }],
+      ['tools/call', { name: 'get_workspace_audit', arguments: { id: 'expired' } }],
+    ]);
+    assert.equal(panel.contents[0]._meta['openai/ui'].preferredDisplayMode, 'fullscreen');
+    assert.match(panel.contents[0].text, /id="workspace-audit-form"/);
+    assert.equal(expired.isError, true);
     assert.equal(result._meta.timeline.turns[0].totalAdded, 3);
     const request = ['tools/call', {
       name: 'refresh_workspace_review', arguments: { workspaceRoot: cwd, etag: result._meta.timeline.etag },

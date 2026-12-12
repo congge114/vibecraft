@@ -72,6 +72,15 @@ npm run uninstall:plugin
 
 ### 在 Codex 桌面版右侧查看
 
+在 macOS 上，可通过 `node scripts/codex-daily.mjs`（或自定义启动器，支持用 `VIBECRAFT_CODEX_PROFILE` 指定默认配置目录）经由本机调试管道启动官方 Codex / ChatGPT 应用并挂载右侧总览卡片。启动前先完全退出使用同一配置目录的实例，打开对话右侧「更改／来源」区域即可看到 VibeCraft。
+
+Codex 卡片显示当前 Git 工作区的改动。关联已登记的本地 Git 项目后，可审查整个项目、审查指定文件或按业务描述解释代码，报告由 Codex CLI 生成。AGY 卡片按会话轮次展示改动，工作区审查由 AGY CLI 执行。
+
+官方 Codex 更新后，重新通过快捷方式启动即可使用更新后的应用。VibeCraft 卡片的「检查更新」会读取更新仓库。Codex 总览会安装到本机运行目录，重开对应启动器后生效。AGY 通过 `agy plugin install` 安装，重启 Antigravity 后生效。若官方应用更新了右栏结构，卡片可能需要 VibeCraft 发布适配版。
+
+**独立插件标签页**
+
+
 在本仓库运行以下命令，安装 Codex 本地插件。
 
 ```bash

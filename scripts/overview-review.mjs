@@ -1,8 +1,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { realpath, stat } from 'node:fs/promises';
-import { delimiter, isAbsolute, join, relative, resolve } from 'node:path';
-import { isPathInside } from '../lib/paths.mjs';
+import { delimiter, join } from 'node:path';
+import { describeWorkspaceReview } from '../lib/workspace-review-task.mjs';
 
 const AGY_TIMEOUT_MS = 610000;
 const STDERR_TAIL_LIMIT = 4096;
@@ -116,36 +115,7 @@ function formatReviewResult(result) {
 }
 
 export async function reviewWorkspace(root, request, command, { signal } = {}) {
-  if (!root || !isAbsolute(root)) throw new Error('尚未识别当前会话的项目目录。请先在项目中启动一次 AGY 对话。');
-  let cwd;
-  try {
-    cwd = await realpath(root);
-  } catch {
-    throw new Error('无法访问当前会话的项目目录，请检查目录是否存在。');
-  }
-  const text = String(request.text || '').trim();
-  let task;
-  switch (request.mode) {
-    case 'all':
-      task = '审查整个项目的业务源代码，包括本次没有改动的文件。先列出审查范围，跳过依赖和生成物，按严重程度给出有证据的问题、影响和修复建议。说明实际覆盖范围与遗漏。';
-      break;
-    case 'file': {
-      if (!text || isAbsolute(text)) throw new Error('请输入项目内文件的相对路径。');
-      const path = await realpath(resolve(cwd, text)).catch(() => null);
-      if (!path || !isPathInside(cwd, path) || !(await stat(path).catch(() => null))?.isFile()) {
-        throw new Error('找不到该项目内的文件，请检查相对路径。');
-      }
-      const name = relative(cwd, path);
-      task = '审查指定文件的完整内容，给出有证据的问题、影响和修复建议。文件路径为 ' + JSON.stringify(name);
-      break;
-    }
-    case 'business':
-      if (!text || text.length > 2000) throw new Error('请输入 1 到 2000 字的业务描述。');
-      task = '根据以下业务描述，在项目中查找实现，解释从入口到结果的调用链、数据变化与异常分支。标出找不到依据的环节。业务描述为 ' + JSON.stringify(text);
-      break;
-    default:
-      throw new Error('未知的审查类型。');
-  }
+  const { cwd, task } = await describeWorkspaceReview(root, request);
   const prompt = '只读分析当前项目，不修改文件，不要生成实施计划，无需调用 MCP 或终端命令，直接在最终聊天回复中写出完整中文报告。用中文简洁回答，分为「### 结论」「### 关键问题」「### 修复建议」，用短列表呈现，引用实际文件:行号。' + task;
   const args = ['--mode', 'plan', '--output-format', 'stream-json', '--print-timeout', '600s', '--print', prompt];
   try {

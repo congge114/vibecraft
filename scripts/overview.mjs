@@ -9,7 +9,7 @@ import { isValidConversationId } from '../lib/paths.mjs';
 import { loadConversationTimeline } from '../lib/review-store.mjs';
 import { reviewWorkspace } from './overview-review.mjs';
 import { buildOverviewExpression } from './overview-card.js';
-import { checkOverviewUpdate, installOverviewUpdate } from './overview-updates.mjs';
+import { createOverviewUpdater } from './overview-updates.mjs';
 
 function defaultPortFile() {
   if (process.platform === 'win32') {
@@ -25,7 +25,7 @@ const portFile = process.env.ANTIGRAVITY_CDP_PORT_FILE || defaultPortFile();
 const once = process.argv.includes('--once');
 const clear = process.argv.includes('--clear');
 const score = (value) => Number.isFinite(value) ? Math.max(0, Math.min(100, Math.round(value))) : '—';
-const overviewUpdates = { message: '', busy: false, release: null };
+const updater = createOverviewUpdater({ mode: 'agy' });
 
 const workspaceReviews = new Map();
 const selectedTurns = new Map();
@@ -48,22 +48,6 @@ async function handleReview(id, request, signal) {
     state.message = error.message;
   } finally {
     state.busy = false;
-  }
-}
-
-async function handleUpdate(action) {
-  const { release } = overviewUpdates;
-  if (overviewUpdates.busy || (action !== 'check' && (!release || action !== `install:${release.tag}`))) return;
-  Object.assign(overviewUpdates, { busy: true, release: null, message: action === 'check' ? '正在检查更新…' : '正在安装…' });
-  try {
-    const result = action === 'check' ? await checkOverviewUpdate() : { message: await installOverviewUpdate(release) };
-    Object.assign(overviewUpdates, result);
-  } catch (error) {
-    const commandFailed = error.cmd || error.code === 'ENOENT';
-    overviewUpdates.message = commandFailed ? '更新失败，请检查网络及 Git、agy 命令是否可用。' : error.message;
-    console.error(error.stderr || error.message);
-  } finally {
-    overviewUpdates.busy = false;
   }
 }
 
@@ -143,10 +127,18 @@ function loadOverviewReview(conversationId) {
 }
 
 function updateRenderer(endpoint, conversationId, review, interactive) {
+  const update = interactive ? {
+    ...updater.snapshot(),
+    workspace: workspaceReviews.get(conversationId) || null,
+  } : null;
+  return evaluateOverview(endpoint, buildOverviewExpression(conversationId, review, update));
+}
+
+export function evaluateOverview(endpoint, expression) {
   return new Promise((resolvePromise, reject) => {
     const socket = new WebSocket(endpoint);
     let settled = false;
-    const timer = setTimeout(() => finish(new Error('Antigravity 调试接口响应超时。')), 4000);
+    const timer = setTimeout(() => finish(new Error('桌面调试接口响应超时。')), 4000);
     function finish(error, value) {
       if (settled) return;
       settled = true;
@@ -156,27 +148,20 @@ function updateRenderer(endpoint, conversationId, review, interactive) {
       else resolvePromise(value);
     }
     socket.addEventListener('open', () => {
-      const update = interactive ? {
-        message: overviewUpdates.message,
-        busy: overviewUpdates.busy,
-        tag: overviewUpdates.release?.tag,
-        workspace: workspaceReviews.get(conversationId) || null,
-      } : null;
-      const expression = buildOverviewExpression(conversationId, review, update);
       socket.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression, returnByValue: true } }));
     }, { once: true });
-    socket.addEventListener('error', () => finish(new Error('无法连接 Antigravity 调试窗口。')), { once: true });
-    socket.addEventListener('close', () => finish(new Error('Antigravity 调试连接已关闭。')), { once: true });
+    socket.addEventListener('error', () => finish(new Error('无法连接桌面调试窗口。')), { once: true });
+    socket.addEventListener('close', () => finish(new Error('桌面调试连接已关闭。')), { once: true });
     socket.addEventListener('message', ({ data }) => {
       let response;
-      try { response = JSON.parse(data); } catch { return finish(new Error('Antigravity 调试消息解析失败。')); }
+      try { response = JSON.parse(data); } catch { return finish(new Error('桌面调试消息解析失败。')); }
       if (response?.id !== 1) return;
       if (response.error || response.result?.exceptionDetails) {
         const detail = response.result?.exceptionDetails?.exception?.description
           || response.result?.exceptionDetails?.text
           || response.error?.message
           || '';
-        finish(new Error(detail ? `Antigravity 总览组件执行失败：${detail}` : 'Antigravity 总览组件执行失败。'));
+        finish(new Error(detail ? `总览组件执行失败：${detail}` : '总览组件执行失败。'));
       } else {
         finish(null, response.result?.result?.value);
       }
@@ -212,7 +197,7 @@ async function refresh(remove = false) {
 
 function applyRefreshResults(results, signal) {
   const action = results.find(result => result.value?.action)?.value.action;
-  if (action) void handleUpdate(action);
+  if (action) void updater.handle(action);
   for (const { value } of results) {
     if (!value) continue;
     if (value.selectedTurnKey) setBounded(selectedTurns, value.conversationId, value.selectedTurnKey);

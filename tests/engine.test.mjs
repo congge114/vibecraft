@@ -669,3 +669,48 @@ test('Audit regression: edit_file Edits[], dryRun apply_edits, --link uninstall,
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('craft-analyzer expanded rules detect diverse smells and prevent one rule from crowding out others', () => {
+  const dir = makeTempDir('vibecraft-rules-');
+  try {
+    const sample = join(dir, 'smells.js');
+    writeFileSync(sample, [
+      'export async function loadData(a, b, c, d, e, f) {',
+      '  const raw = readFileSync(a, "utf8");',
+      '  const msg1 = "https://api.example.com/v1/orders";',
+      '  const msg2 = "https://api.example.com/v1/orders";',
+      '  const msg3 = "https://api.example.com/v1/orders";',
+      '  try { JSON.parse(raw); } catch (err) {}',
+      '  el.innerHTML = raw;',
+      '  const label = a ? (b ? "x" : "y") : "z";',
+      '  if (a && b && c && d && e) return label;',
+      '  if (a === 1) return msg1;',
+      '  else if (a === 2) return msg2;',
+      '  else if (a === 3) return msg3;',
+      '  else if (a === 4) return "d";',
+      '  else if (a === 5) return "e";',
+      '  // TODO: clean up later',
+      '}',
+      'export class StatelessHelper {',
+      '  format(x) { return String(x).trim(); }',
+      '}',
+    ].join('\n') + '\n');
+
+    const res = analyzeTurnCraft({
+      workspaceRoot: dir,
+      files: [{ path: sample, relPath: 'smells.js', action: 'create', addedLines: 19, removedLines: 0 }],
+    });
+    const titles = new Set(res.findings.map(f => f.title));
+    assert.ok(titles.has('函数位置参数过多'), `missing param count rule: ${[...titles]}`);
+    assert.ok(titles.has('异步函数中混用同步阻塞调用'), `missing async sync-io rule: ${[...titles]}`);
+    assert.ok(titles.has('空 catch 块静默吞掉异常'), `missing empty catch rule: ${[...titles]}`);
+    assert.ok(titles.has('高危动态执行或原生 HTML 注入'), `missing innerHTML rule: ${[...titles]}`);
+    assert.ok(titles.has('长条件分支链'), `missing else-if chain rule: ${[...titles]}`);
+    assert.ok(titles.has('重复硬编码字面量'), `missing duplicate literal rule: ${[...titles]}`);
+    assert.ok(titles.has('无状态单方法空壳类'), `missing stateless wrapper class rule: ${[...titles]}`);
+    assert.ok(titles.has('存在未收口的 TODO / FIXME 标记'), `missing TODO rule: ${[...titles]}`);
+    assert.ok(titles.has('单行条件判断过于复杂') || titles.has('嵌套三元表达式影响可读性'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

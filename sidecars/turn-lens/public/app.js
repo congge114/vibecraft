@@ -180,19 +180,33 @@
     ].join('\n');
   }
 
+  async function copyText(text) {
+    const value = String(text ?? '');
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(value);
+        return true;
+      } catch { /* Fallback below. */ }
+    }
+    try {
+      const area = document.createElement('textarea');
+      area.value = value;
+      area.setAttribute('readonly', '');
+      area.style.cssText = 'position:fixed;inset:-9999px;opacity:0';
+      document.body.append(area);
+      area.select();
+      const ok = Boolean(document.execCommand?.('copy'));
+      area.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
   async function sendToCurrentAgent(prompt, successToast) {
     if (!window.sidecar?.agent?.sendMessage || !state.conversationId) {
-      if (navigator.clipboard?.writeText) {
-        try {
-          await navigator.clipboard.writeText(prompt);
-          showToast('独立预览模式：已将指令复制到剪贴板');
-          return;
-        } catch {
-          showToast('剪贴板写入受限，请手动复制该重构指令');
-          return;
-        }
-      }
-      showToast('当前环境不支持直发 Agent，请在对话中手动发起');
+      const ok = await copyText(prompt);
+      showToast(ok ? '已将重构指令复制到剪贴板' : '剪贴板写入受限，请手动复制该重构指令');
       return;
     }
     try {
@@ -305,12 +319,19 @@
               })
             : el('div', { className: 'finding-loc', text: loc }))
         : null;
-      const actions = item.refactorPrompt && !mcp
+      const actions = item.refactorPrompt
         ? [el('button', {
             type: 'button',
             className: 'link-action',
-            text: '让 Agent 按此重构',
-            onclick: () => sendToCurrentAgent(item.refactorPrompt, '已把精准重构指令发送给当前对话 Agent'),
+            text: mcp ? '复制重构指令' : '让 Agent 按此重构',
+            onclick: async () => {
+              if (mcp) {
+                const ok = await copyText(item.refactorPrompt);
+                showToast(ok ? '已复制重构指令' : '复制失败，请手动复制');
+                return;
+              }
+              await sendToCurrentAgent(item.refactorPrompt, '已把精准重构指令发送给当前对话 Agent');
+            },
           })]
         : [];
       els.findingsList.append(
@@ -614,6 +635,65 @@
     }
   });
 
+  function initWorkspaceAudit() {
+    const panel = $('workspace-audit');
+    const form = $('workspace-audit-form');
+    const mode = $('workspace-audit-mode');
+    const input = $('workspace-audit-input');
+    const button = $('workspace-audit-submit');
+    const status = $('workspace-audit-status');
+    const report = $('workspace-audit-report');
+    const actions = $('workspace-audit-actions');
+    const copyBtn = $('workspace-audit-copy');
+    const clearBtn = $('workspace-audit-clear');
+    const fields = {
+      all: ['审查整个项目', ''],
+      file: ['审查这个文件', '文件相对路径，例如 src/app.js'],
+      business: ['解释业务代码', '描述一个业务，例如订单如何退款'],
+    };
+    copyBtn?.addEventListener('click', async () => {
+      const ok = await copyText(report.textContent || '');
+      showToast(ok ? '已复制审查结果' : '复制失败');
+    });
+    clearBtn?.addEventListener('click', () => {
+      report.textContent = '';
+      report.hidden = true;
+      if (actions) actions.hidden = true;
+      status.hidden = true;
+    });
+    mode.addEventListener('change', () => {
+      const [label, hint] = fields[mode.value];
+      button.textContent = label;
+      input.value = '';
+      input.hidden = !hint;
+      input.required = Boolean(hint);
+      input.placeholder = hint;
+      input.setAttribute('aria-label', hint);
+    });
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (button.disabled) return;
+      button.disabled = mode.disabled = input.disabled = true;
+      status.hidden = false;
+      status.textContent = '正在审查，完成后报告会显示在这里…';
+      report.hidden = true;
+      if (actions) actions.hidden = true;
+      try {
+        report.textContent = await mcp.auditWorkspace(mode.value, input.value.trim());
+        report.hidden = !report.textContent;
+        if (actions) actions.hidden = !report.textContent;
+        status.hidden = true;
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        button.disabled = mode.disabled = input.disabled = false;
+      }
+    });
+    function sync() { panel.hidden = !mcp.conversationId; }
+    sync();
+    window.addEventListener('vibecraft-timeline', sync);
+  }
+
   async function init() {
     if (mcp) {
       els.settingsBtn.hidden = true;
@@ -627,6 +707,7 @@
         className: 'text-input',
       }) : null;
       if (mcp.codex) {
+        initWorkspaceAudit();
         els.turnSelect.setAttribute('aria-label', '工作区改动');
         els.refreshBtn.setAttribute('aria-label', '刷新工作区改动');
         els.refreshBtn.title = '刷新工作区改动';

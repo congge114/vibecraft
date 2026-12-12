@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -61,7 +62,7 @@ export function createTurnLensHandlers({
   getDefaultConversationId = () => env.ANTIGRAVITY_CONVERSATION_ID || '',
   fetchImpl = globalThis.fetch,
 } = {}) {
-  const version = env.VIBECRAFT_VERSION || '0.2.0';
+  const version = env.VIBECRAFT_VERSION || '0.3.0';
   const inflightReviews = new Map();
 
   const handlers = {
@@ -262,13 +263,28 @@ export async function startStandaloneServer(options = {}) {
   const handlers = createTurnLensHandlers({ ...options, standalone: true });
   const loadWorkspace = codexWorkspace ? (await import('../../lib/codex-workspace-review.mjs')).loadCodexWorkspaceReview : null;
   const workspace = loadWorkspace ? await loadWorkspace(codexWorkspace) : null;
+  const token = workspace ? randomUUID() : '';
+  const runAudit = workspace ? (await import('../../scripts/codex-workspace-audit.mjs')).runCodexWorkspaceAudit : null;
+  let auditing = false;
   const preload = workspace ? `window.turnLensMcp = {
     codex: true,
     conversationId: ${JSON.stringify(workspace.conversationId)},
     async timeline(etag) {
-      const response = await fetch('/api/timeline?' + new URLSearchParams({ etag }));
+      const response = await fetch('/api/timeline?' + new URLSearchParams({ etag }), {
+        headers: { 'X-VibeCraft-Token': location.hash.slice(1) },
+      });
       if (!response.ok) throw new Error('无法读取项目改动。');
       return response.json();
+    },
+    async auditWorkspace(mode, text) {
+      const response = await fetch('/api/workspace-audit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-VibeCraft-Token': location.hash.slice(1) },
+        body: JSON.stringify({ mode, text }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.message || result.error?.message || '无法完成代码审查。');
+      return result.report;
     }
   };` : STANDALONE_PRELOAD;
   const server = createServer(async (req, res) => {
@@ -279,6 +295,25 @@ export async function startStandaloneServer(options = {}) {
       }
       const url = new URL(req.url || '/', 'http://127.0.0.1');
       const path = url.pathname;
+      if (workspace && ['/api/timeline', '/api/workspace-audit'].includes(path) && req.headers['x-vibecraft-token'] !== token) {
+        writeHttpResult(res, errorResult(403, 'FORBIDDEN', '请从 VibeCraft 预览链接打开面板。'));
+        return;
+      }
+      if (workspace && path === '/api/workspace-audit' && req.method === 'POST') {
+        const parsed = await readPostJson(req);
+        if (!parsed.data) writeHttpResult(res, parsed);
+        else if (auditing) writeHttpResult(res, errorResult(409, 'BUSY', '项目审查正在进行。'));
+        else {
+          auditing = true;
+          try {
+            const report = await runAudit(workspace.workspaceRoot, parsed.data);
+            writeHttpResult(res, { status: 200, body: { report } });
+          } finally {
+            auditing = false;
+          }
+        }
+        return;
+      }
       const expectedMethod = API_ROUTES.get(path) ?? (ASSETS.has(path) || path === '/preload.js' ? 'GET' : null);
 
       let result;
@@ -311,6 +346,7 @@ export async function startStandaloneServer(options = {}) {
       resolvePromise();
     });
   });
+  if (workspace) server.previewUrl = `http://127.0.0.1:${server.address().port}/#${token}`;
   return server;
 }
 
