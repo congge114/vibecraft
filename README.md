@@ -68,7 +68,7 @@ cd vibecraft
   ```bash
   npm run overview
   ```
-  默认自动适配 macOS / Windows / Linux 的 `DevToolsActivePort` 路径，也可用环境变量 `ANTIGRAVITY_CDP_PORT_FILE` 指定。打开会话右侧「总览」即可实时看到改动解释、双轴评分、审查建议与工作区审查入口。
+  0.3.1 支持 AGY 2.40 使用的本机 HTTP 会话页和原有 HTTPS 会话页。默认自动适配 macOS / Windows / Linux 的 `DevToolsActivePort` 路径，也可用环境变量 `ANTIGRAVITY_CDP_PORT_FILE` 指定。打开会话右侧「总览」即可实时看到改动解释、双轴评分、审查建议与工作区审查入口。
 
 #### 3. 独立右侧栏标签页（Aux Pane）
 在 Antigravity 桌面版 2.34+ 对话中发送「在右栏打开 VibeCraft 改动解释」，或从「总览 → 插件」打开并点击「加载当前会话」，右上角齿轮可切换 `manual` / `auto-agent` / `byok-silent`（支持 OpenAI / Gemini / Anthropic / 本地 Ollama，切换服务商自动清空旧 Key）。
@@ -77,7 +77,7 @@ cd vibecraft
 
 ### 二、在 OpenAI Codex 中使用
 
-VibeCraft 为 Codex 提供**两种形态**，可按需任选或同时启用：
+VibeCraft 为 Codex 提供**以下使用方式**，可按需任选或同时启用：
 
 #### 方式 A：Codex 本地插件 & MCP 交互面板（推荐，跨平台）
 在仓库根目录执行：
@@ -92,7 +92,20 @@ codex plugin add vibecraft@vibecraft-local
 2. 也可在对话中直接让 Codex 调用工具，例如发送「用 VibeCraft 查看当前项目的 Git 改动」。
 3. 面板内支持直接发起 **只读工作区审查**（MCP 工具 `start_workspace_audit` / `get_workspace_audit`，底层运行 `codex exec --sandbox read-only --ephemeral`），并一键「复制重构指令」或「复制结果」。
 
-#### 方式 B：Codex 桌面版原生右侧栏卡片（macOS）
+#### 方式 B：Windows 桌面右栏（0.3.1）
+
+适用于 Microsoft Store 版 Codex。需 Windows PowerShell 和 Node.js 22+，可使用 Codex 自带的 Node.js。解压完整源码后在仓库根目录运行：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-codex-windows.ps1
+```
+
+1. 从桌面 **Codex - VibeCraft** 快捷方式启动独立窗口，打开会话右侧总览。原先打开的普通窗口不受影响。保留最小化的 PowerShell 同步窗口。
+2. 在 `%LOCALAPPDATA%\VibeCraft\projects.json` 中登记本地 Git 项目，例如 `["D:/code/shop","C:/src/tools"]`，保存后重新启动该实例。项目以文件夹名匹配，未登记或重名时只显示未关联提示。
+3. 启动器使用 `%LOCALAPPDATA%\VibeCraft\CodexProfile` 独立配置，可能需要重新登录。运行时仅在 127.0.0.1 的随机端口开放桌面调试，其他本机程序也可能访问，请仅在可信设备使用，使用后完全退出该实例。安装目录是 `%LOCALAPPDATA%\VibeCraft\runtime`，再次安装会保留项目清单。
+4. 非默认安装可设置 `VIBECRAFT_CODEX_APP` 指向桌面程序。诊断时可直接运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\VibeCraft\runtime\scripts\codex-windows.ps1"` 查看日志。
+
+#### 方式 C：Codex 桌面版原生右侧栏卡片（macOS）
 可在 Codex / ChatGPT Desktop 对话右侧 **「更改 / 来源」** 下方直接挂载与 Antigravity 同款的 VibeCraft 卡片（含三模式工作区审查、复制全部指令与底部在线检查更新）：
 
 1. 在 `~/Library/Application Support/VibeCraft/projects.json` 写入需要关联的本地 Git 项目绝对路径数组（文件不存在时也能正常启动，只是暂不匹配项目）：

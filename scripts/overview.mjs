@@ -169,6 +169,12 @@ export function evaluateOverview(endpoint, expression) {
   });
 }
 
+export function isLocalConversationPage(page) {
+  return ['http:', 'https:'].includes(page.protocol)
+    && ['127.0.0.1', 'localhost', '[::1]'].includes(page.hostname)
+    && !page.username && !page.password && /^\/c\/[^/]+/.test(page.pathname);
+}
+
 async function refresh(remove = false) {
   const port = Number((await readFile(portFile, 'utf8')).split('\n')[0]);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Antigravity 调试端口不可用。');
@@ -185,7 +191,7 @@ async function refresh(remove = false) {
     } catch {
       continue;
     }
-    if (page.protocol !== 'https:' || !['127.0.0.1', 'localhost', '[::1]'].includes(page.hostname)) continue;
+    if (!isLocalConversationPage(page)) continue;
     if (endpoint.protocol !== 'ws:' || endpoint.hostname !== '127.0.0.1' || endpoint.port !== String(port) || !endpoint.pathname.startsWith('/devtools/page/')) continue;
     const [, id] = page.pathname.match(/^\/c\/([^/]+)/) || [];
     if (!isValidConversationId(id) && !remove) continue;
