@@ -130,6 +130,20 @@ function renderOutput(output, message) {
   }
 }
 
+// Codex retains inactive threads in the DOM. Only use the panel with a visible layout.
+function visibleCodexPanel() {
+  return Array.from(document.querySelectorAll('[data-summary-panel-variant="summary"]'))
+    .find(panel => panel.getClientRects().length && panel.checkVisibility({ visibilityProperty: true, opacityProperty: true }));
+}
+
+function identifyProject() {
+  const panel = visibleCodexPanel();
+  const rows = panel?.querySelector('header')?.closest('section')?.innerText.split('\n');
+  return rows?.find(line => line.includes(' · '))?.split(' · ')[0] || '';
+}
+
+export const codexProjectExpression = `(() => { ${visibleCodexPanel} return (${identifyProject})(); })()`;
+
 function findOverviewHost(panel) {
   if (panel.hasAttribute('data-summary-panel-variant')) {
     return panel.querySelector('header')?.closest('section')?.parentElement || panel;
@@ -143,6 +157,10 @@ function findOverviewHost(panel) {
 
 function ensureOverviewCard(panel) {
   let card = document.querySelector('[data-vibecraft-overview]');
+  if (card && !panel.contains(card)) {
+    card.remove();
+    card = null;
+  }
   if (!card) {
     card = document.createElement('section');
     card.dataset.vibecraftOverview = '';
@@ -533,7 +551,7 @@ function ensureConversationObserver() {
 
 export function renderOverviewCard(conversationId, review, update) {
   const panel = update?.codex
-    ? document.querySelector('[data-summary-panel-variant="summary"]')
+    ? visibleCodexPanel()
     : document.querySelector('[data-testid="overview-panel"]');
   if (update?.codex && update.project) {
     const project = panel?.querySelector('header')?.closest('section')?.innerText.split('\n');
@@ -586,6 +604,7 @@ export function renderOverviewCard(conversationId, review, update) {
 
 const SERIALIZED_HELPERS = [
   currentConversationId,
+  visibleCodexPanel,
   element,
   cardStyles,
   copyTextToClipboard,

@@ -348,3 +348,22 @@ test('Turn Lens standalone server serves UI assets, settings, timeline, and BYOK
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Codex project detection and mounting follow the visible thread, even if the first panel is cached', async () => {
+  const { codexProjectExpression } = await import('../scripts/overview-card.js');
+  const panels = ['first', 'second'].map(name => ({
+    visible: false,
+    getClientRects() { return this.visible ? [{}] : []; },
+    checkVisibility() { return this.visible; },
+    querySelector() { return { closest: () => ({ innerText: name + ' · main' }) }; },
+  }));
+  const document = { querySelectorAll: () => panels, querySelector: () => null };
+  const project = new Function('document', 'return ' + codexProjectExpression);
+  const render = new Function('document', 'location', 'return ' + buildOverviewExpression('thread', null, { codex: true }));
+  for (const index of [1, 0, 1, -1]) {
+    panels.forEach((panel, i) => { panel.visible = i === index; });
+    assert.equal(project(document), ['first', 'second'][index] ?? '');
+    // Stop at the conversation guard, before writing to the DOM.
+    assert.equal(render(document, { pathname: '/c/other' }).overview, index !== -1);
+  }
+});

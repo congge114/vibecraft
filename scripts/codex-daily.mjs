@@ -7,7 +7,7 @@ import { loadCodexWorkspaceReview } from '../lib/codex-workspace-review.mjs';
 import { runCodexAuditIntoState } from './codex-workspace-audit.mjs';
 import { windowsTransport } from './codex-windows.mjs';
 import { buildOverviewPayload } from './overview.mjs';
-import { buildOverviewExpression } from './overview-card.js';
+import { buildOverviewExpression, codexProjectExpression } from './overview-card.js';
 import { createOverviewUpdater } from './overview-updates.mjs';
 
 const windows = process.platform === 'win32';
@@ -29,14 +29,8 @@ for (const path of projects) {
 const states = new Map();
 let reported = false;
 
-function identifyProject() {
-  const panel = document.querySelector('[data-summary-panel-variant="summary"]');
-  const rows = panel?.querySelector('header')?.closest('section')?.innerText.split('\n');
-  return rows?.find(line => line.includes(' · '))?.split(' · ')[0] || '';
-}
-
 async function update(title, evaluate) {
-  const project = await evaluate('(' + identifyProject + ')()');
+  const project = await evaluate(codexProjectExpression);
   const root = roots.get(project);
   if (!root) {
     const emptyResult = await evaluate(buildOverviewExpression(title, null, { codex: true, project, ...updater.snapshot() }));
