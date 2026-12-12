@@ -4,10 +4,11 @@ import { homedir } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadCodexWorkspaceReview } from '../lib/codex-workspace-review.mjs';
+import { identifySession, sessionTimeline } from '../lib/codex-session.mjs';
 import { runCodexAuditIntoState } from './codex-workspace-audit.mjs';
 import { windowsTransport } from './codex-windows.mjs';
 import { buildOverviewPayload } from './overview.mjs';
-import { buildOverviewExpression, codexProjectExpression } from './overview-card.js';
+import { buildOverviewExpression, codexContextExpression } from './overview-card.js';
 import { createOverviewUpdater } from './overview-updates.mjs';
 
 const windows = process.platform === 'win32';
@@ -27,29 +28,41 @@ for (const path of projects) {
 }
 
 const states = new Map();
-let reported = false;
+async function refresh(state, threadId, manual) {
+  const session = await identifySession(threadId, state.lookup).catch(() => null);
+  if (session) return sessionTimeline(session, state.tracker);
+  if (manual) return { ...await loadCodexWorkspaceReview(manual), context: '已登记项目 · ' + basename(manual) };
+  return { turns: [] };
+}
 
 async function update(title, evaluate) {
-  const project = await evaluate(codexProjectExpression);
-  const root = roots.get(project);
-  if (!root) {
-    const emptyResult = await evaluate(buildOverviewExpression(title, null, { codex: true, project, ...updater.snapshot() }));
-    if (emptyResult?.rendered && !reported) { console.log('VibeCraft card mounted'); reported = true; }
-    if (emptyResult?.action) void updater.handle(emptyResult.action);
-    return;
+  const context = await evaluate(codexContextExpression);
+  if (!context) return;
+  const { project, threadId } = context;
+  const manual = roots.get(project);
+  const key = threadId || 'project:' + project;
+  if (!states.has(key)) {
+    if (states.size >= 8) states.delete(states.keys().next().value);
+    states.set(key, { refreshAt: 0, lookup: {}, tracker: {} });
   }
-  if (!states.has(root)) states.set(root, { refreshAt: 0 });
-  const state = states.get(root);
+  const state = states.get(key);
   if (Date.now() >= state.refreshAt) {
     state.refreshAt = Date.now() + 6000;
-    const timeline = await loadCodexWorkspaceReview(root, state.etag);
-    if (!timeline.unchanged) {
-      state.etag = timeline.etag;
-      state.review = buildOverviewPayload(timeline);
+    let next;
+    try { next = await refresh(state, threadId, manual); }
+    catch { next = { turns: [], emptyMessage: '无法读取当前目录的改动，请检查目录权限和 Git 安装。' }; }
+    if (next.workspaceRoot !== state.timeline?.workspaceRoot) {
+      state.selected = null;
+      state.workspace = null;
     }
+    state.timeline = next;
   }
-  const options = { codex: true, project, canAudit: true, workspace: state.workspace, ...updater.snapshot() };
-  const result = await evaluate(buildOverviewExpression(title, state.review, options));
+  const { workspaceRoot: root, emptyMessage } = state.timeline;
+  const options = { codex: true, project: threadId ? '' : project, threadId, context: state.timeline.context,
+    emptyMessage, canAudit: Boolean(root), workspace: state.workspace, ...updater.snapshot() };
+  const review = buildOverviewPayload(state.timeline, state.selected);
+  const result = await evaluate(buildOverviewExpression(title, review, options));
+  if (result?.selectedTurnKey) state.selected = result.selectedTurnKey === state.timeline.latestEditedTurnKey ? null : result.selectedTurnKey;
   if (result?.rendered && !state.mounted) {
     console.log('VibeCraft card mounted');
     state.mounted = true;
@@ -57,7 +70,7 @@ async function update(title, evaluate) {
   if (result?.action) void updater.handle(result.action);
   if (state.workspace?.busy) return;
   if (result?.clearWorkspaceReview) state.workspace = null;
-  if (result?.reviewRequest) void runCodexAuditIntoState(state, root, result.reviewRequest);
+  if (root && result?.reviewRequest) void runCodexAuditIntoState(state, root, result.reviewRequest);
 }
 
 function pipeTransport() {

@@ -136,6 +136,17 @@ function visibleCodexPanel() {
     .find(panel => panel.getClientRects().length && panel.checkVisibility({ visibilityProperty: true, opacityProperty: true }));
 }
 
+function localThreadId(panel) {
+  if (!panel) return '';
+  for (let parent = panel.parentElement; parent; parent = parent.parentElement) {
+    const ids = parent.querySelectorAll('[data-above-composer-conversation-id]');
+    if (ids.length === 1) return ids[0].dataset.aboveComposerConversationId;
+    if (ids.length > 1) break;
+  }
+  const row = document.querySelector('[data-app-action-sidebar-thread-active="true"][data-app-action-sidebar-thread-host-id="local"]');
+  return row?.dataset.appActionSidebarThreadId?.replace(/^local:/, '') || '';
+}
+
 function identifyProject() {
   const panel = visibleCodexPanel();
   const rows = panel?.querySelector('header')?.closest('section')?.innerText.split('\n');
@@ -143,6 +154,11 @@ function identifyProject() {
 }
 
 export const codexProjectExpression = `(() => { ${visibleCodexPanel} return (${identifyProject})(); })()`;
+
+export const codexContextExpression = `(() => { ${visibleCodexPanel} ${localThreadId} ${identifyProject}
+  const panel = visibleCodexPanel();
+  return panel ? { project: identifyProject(), threadId: localThreadId(panel) } : null;
+})()`;
 
 function findOverviewHost(panel) {
   if (panel.hasAttribute('data-summary-panel-variant')) {
@@ -303,7 +319,7 @@ function updateWorkspaceForm(card, view, formSlot, conversationId, review, updat
   const submitBtn = formSlot.querySelector('[data-role="review-submit"]');
   const outputBox = formSlot.querySelector('[data-role="review-output"]');
   const wsState = update.workspace;
-  const autoOpen = String(update.codex || !review || Boolean(wsState?.busy || wsState?.message || pending.reviewRequest));
+  const autoOpen = String(!review || Boolean(wsState?.busy || wsState?.message || pending.reviewRequest));
   if (formSlot.dataset.autoOpen !== autoOpen) {
     formSlot.open = autoOpen === 'true' || formSlot.dataset.userOpen === 'true' || formSlot.contains(view.activeElement);
     formSlot.dataset.autoOpen = autoOpen;
@@ -376,7 +392,7 @@ function renderFindingCard(finding) {
 function renderFileCard(file, expanded) {
   const entry = element('article', null, 'file');
   const heading = element('div', null, 'row');
-  const actionLabel = ['create', 'created', 'new', 'write', 'add'].includes(file.action) ? '新建' : '修改';
+  const actionLabel = file.action === 'delete' ? '删除' : ['create', 'created', 'new', 'write', 'add'].includes(file.action) ? '新建' : '修改';
   heading.append(
     element('span', actionLabel, 'pill'),
     element('strong', file.path),
@@ -400,7 +416,7 @@ function syncTurnHeader(turnHeader, conversationId, review, update, selectedTurn
   const turnsSig = JSON.stringify([conversationId, review?.turns]);
   if (turnSelect.dataset.signature !== turnsSig) {
     turnSelect.replaceChildren(...(review?.turns || []).map(({ turnKey, turnIndex, fileCount }) => new Option(
-      fileCount ? `第 ${turnIndex} 轮 · ${fileCount} 文件` : `第 ${turnIndex} 轮`,
+      turnKey === 'workspace' ? `工作区 · ${fileCount} 文件` : turnKey === 'snapshot' ? '文件快照' : turnKey === 'recent' ? '最近提交' : fileCount ? `第 ${turnIndex} 轮 · ${fileCount} 文件` : `第 ${turnIndex} 轮`,
       turnKey,
     )));
     turnSelect.dataset.signature = turnsSig;
@@ -412,15 +428,18 @@ function syncTurnHeader(turnHeader, conversationId, review, update, selectedTurn
   }
   turnHeader.hidden = !review;
   if (!review) return;
+  statusPill.hidden = review.turnKey === 'snapshot';
   statusPill.textContent = review.statusLabel;
   statusPill.className = `pill ${review.status}`;
-  sourceBadge.textContent = review.sourceLabel;
+  sourceBadge.textContent = review.turnKey === 'snapshot' ? '文件快照' : review.sourceLabel;
   sourceBadge.className = 'pill muted';
 }
 
 function renderSummaryBody(turnBody, review, expanded, update) {
+  if (update?.context) turnBody.append(element('p', update.context, 'muted'));
   if (!review) {
-    turnBody.append(element('p', update?.codex && !update.canAudit ? '当前对话未关联已登记的 Git 项目。' : '本会话暂无代码改动。', 'muted'));
+    const message = update?.codex && !update.canAudit ? '未找到本地会话目录。请打开本地对话，或在 projects.json 中登记项目。' : '尚未检测到可展示的文件改动。';
+    turnBody.append(element('p', update?.emptyMessage || message, 'muted'));
     return;
   }
   if (review.userPrompt) {
@@ -428,18 +447,20 @@ function renderSummaryBody(turnBody, review, expanded, update) {
     prompt.title = review.userPrompt;
     turnBody.append(prompt);
   }
-  turnBody.append(element('strong', review.headline));
+  const snapshot = review.turnKey === 'snapshot';
+  turnBody.append(element('strong', snapshot ? '当前源码体检' : review.headline));
   if (review.summary) turnBody.append(element('p', review.summary));
 
   const meters = element('div', null, 'meters');
   meters.append(renderMeter('复用与封装', review.cohesionScore), renderMeter('简洁与克制', review.restraintScore));
   const meta = element('div', null, 'row');
   meta.append(
-    element('span', review.turnKey === 'workspace' ? `工作区 · ${review.fileCount} 个文件` : `第 ${review.turnIndex} 轮 · ${review.fileCount} 个文件`, 'muted'),
+    element('span', review.turnKey === 'recent' ? '仓库最近提交' : review.turnKey === 'workspace' ? `工作区 · ${review.fileCount} 个文件` : `第 ${review.turnIndex} 轮 · ${review.fileCount} 个文件`, 'muted'),
     element('span', `+${review.addedLines}`, 'good'),
     element('span', `-${review.removedLines}`, 'refactor'),
   );
-  turnBody.append(meters, meta);
+  turnBody.append(meters);
+  if (!snapshot) turnBody.append(meta);
 
   if (review.findings.length) {
     const section = element('section', null, 'stack');
@@ -450,11 +471,13 @@ function renderSummaryBody(turnBody, review, expanded, update) {
       titleRow.append(copyButton('复制全部指令', () => prompts.map((p, idx) => `${idx + 1}. ${p}`).join('\n')));
     }
     section.append(titleRow, ...review.findings.map(renderFindingCard));
-    turnBody.append(section);
+    turnBody.append(update?.codex && review.findings.length > 2
+      ? renderDisclosure('展开审查建议 · ' + review.findings.length, 'findings', section, expanded)
+      : section);
   }
 
   const filesWrap = element('div', null, 'stack');
-  filesWrap.append(...review.files.map(file => renderFileCard(file, expanded)));
+  filesWrap.append(...review.files.map(file => snapshot ? element('div', file.path, 'file') : renderFileCard(file, expanded)));
   if (review.fileCount > review.files.length) {
     filesWrap.append(element('p', `总览显示前 ${review.files.length} 个文件`, 'muted'));
   }
@@ -485,7 +508,7 @@ function updateSummarySlot(card, summarySlot, conversationId, review, update, sa
   const turnBody = turnHeader.nextElementSibling;
   syncTurnHeader(turnHeader, conversationId, review, update, selectedTurnKey);
 
-  const summarySig = JSON.stringify([conversationId, review, update?.canAudit]);
+  const summarySig = JSON.stringify([conversationId, review, update?.canAudit, update?.context, update?.emptyMessage]);
   if (card.dataset.summarySignature === summarySig) return;
   const expanded = new Map();
   if (sameConversation && turnBody.dataset.turnKey === review?.turnKey) {
@@ -553,6 +576,7 @@ export function renderOverviewCard(conversationId, review, update) {
   const panel = update?.codex
     ? visibleCodexPanel()
     : document.querySelector('[data-testid="overview-panel"]');
+  if (update?.codex && update.threadId !== undefined && localThreadId(panel) !== update.threadId) return { rendered: false };
   if (update?.codex && update.project) {
     const project = panel?.querySelector('header')?.closest('section')?.innerText.split('\n');
     if (!project?.some(line => line.split(' · ')[0] === update.project)) {
@@ -567,7 +591,10 @@ export function renderOverviewCard(conversationId, review, update) {
     return { overview: Boolean(panel), rendered: false };
   }
 
+  const old = document.querySelector('[data-vibecraft-overview]');
+  if (update?.codex && old && old.dataset.threadId !== (update.threadId || '')) old.remove();
   const card = ensureOverviewCard(panel);
+  if (update?.codex) card.dataset.threadId = update.threadId || '';
   const view = card.shadowRoot;
   ensureCardLayout(card, view);
 
@@ -605,6 +632,7 @@ export function renderOverviewCard(conversationId, review, update) {
 const SERIALIZED_HELPERS = [
   currentConversationId,
   visibleCodexPanel,
+  localThreadId,
   element,
   cardStyles,
   copyTextToClipboard,

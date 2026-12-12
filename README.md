@@ -19,7 +19,7 @@ VibeCraft 是一个零运行时第三方依赖的开源代码工艺 Skill + 双�
 
 | 能力 | Google Antigravity | OpenAI Codex（桌面版 / 插件） |
 | :--- | :--- | :--- |
-| **改动来源** | 按会话轮次实时追踪（Hook + `transcript.jsonl` + Git） | 当前本地 Git 工作区改动（含未跟踪新建文件预览） |
+| **改动来源** | 按会话轮次实时追踪（Hook + `transcript.jsonl` + Git） | 桌面右栏自动识别本地会话、Git 工作区与非 Git 源码快照 |
 | **右侧栏展示** | 右侧「总览」原生卡片 + Aux Pane 独立面板 + 产物 `vibecraft-turn-review.md` + 对话末尾零 Token 内联卡 | 右侧「更改 / 来源」下方原生卡片 + MCP 独立标签页 |
 | **只读工作区审查** | 调用 `agy` CLI（整个项目 / 指定文件 / 业务逻辑） | 调用 `codex exec --sandbox read-only`（右侧卡片 & MCP 面板均支持） |
 | **重构指令复制** | 支持一键发给当前对话、单条复制、一键「复制全部指令」 | 支持单条复制、一键「复制全部指令」、报告「复制结果」（兼容 Electron 剪贴板回退） |
@@ -92,6 +92,15 @@ codex plugin add vibecraft@vibecraft-local
 2. 也可在对话中直接让 Codex 调用工具，例如发送「用 VibeCraft 查看当前项目的 Git 改动」。
 3. 面板内支持直接发起 **只读工作区审查**（MCP 工具 `start_workspace_audit` / `get_workspace_audit`，底层运行 `codex exec --sandbox read-only --ephemeral`），并一键「复制重构指令」或「复制结果」。
 
+### Windows 和 macOS 桌面右栏自动识别
+
+从 **Codex - VibeCraft** 启动后打开本地会话的右侧总览。无需预先登记项目。右栏根据当前可见会话的 ID 读取本机 `$CODEX_HOME/sessions`（默认 `~/.codex/sessions`）中的对应记录，获取工作目录。旧的 `projects.json` 仅在会话目录无法识别时按唯一项目名回退。不会根据聊天标题猜测目录。独立 MCP 面板仍按传入的 Git 路径工作。
+
+- **Git 项目**　优先识别当前目录所属的仓库。普通聊天的工作目录若本身不在仓库内，会检查下一层及 `work/` 下的直接子目录，仅自动选取唯一的仓库。工作区展示未提交的整体差异，包括手工编辑。已提交后可从下拉框切换到有成功文件补丁或可验证提交记录的轮次。如果工作区干净且没有会话记录，则单独标注仓库最近一次可读取的提交，不把它认作当前会话的修改。
+- **非 Git 目录**　没有历史差异时，显示当前源码快照、静态评分与文件清单，不把已有文件算成新增。会话可见且同步程序运行时约每 6 秒采样一次，比较本轮观察到的变化。快照仅保存在内存，重启或缓存淘汰后会重建。最多读取 3 层子目录、40 个目录、100 个文件，每个文件不超过 128 KiB，总计不超过 2 MiB。跳过隐藏目录、符号链接、常见依赖和部分敏感文件。
+- **历史与边界**　最多显示 12 条记录，读取会话文件末尾最多 16 MiB。较长会话的轮次编号以读取范围为准。没有成功补丁、提交记录或先前快照时，无法复原旧文件的精确差异。快照对比使用首尾相同内容之间的变化区间，可能包含手动编辑。补丁体检只依据记录中的代码片段。静态体检在本地完成，手动点选深度审查才会调用 Codex CLI。
+- **同版本升级**　如果已经安装较早的 0.3.2，请重新下载发布包，按下面的平台说明重新运行安装脚本，再重启独立实例和同步程序。原有项目清单会保留。
+
 #### 方式 B：Windows 桌面右栏（0.3.2）
 
 适用于 Microsoft Store 版 Codex。需 Windows PowerShell 和 Node.js 22+，可使用 Codex 自带的 Node.js。解压完整源码后在仓库根目录运行：
@@ -103,7 +112,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-codex-
 安装时会优先读取本机客户端内的蓝紫色 Codex 图标，找不到时使用桌面程序图标。再次运行安装命令可刷新快捷方式图标，保留项目清单。
 
 1. 从桌面 **Codex - VibeCraft** 快捷方式启动独立窗口，打开会话右侧总览。原先打开的普通窗口不受影响。保留最小化的 PowerShell 同步窗口。
-2. 在 `%LOCALAPPDATA%\VibeCraft\projects.json` 中登记本地 Git 项目，例如 `["D:/code/shop","C:/src/tools"]`，保存后重新启动该实例。项目以文件夹名匹配，未登记或重名时只显示未关联提示。
+2. 右栏会自动显示项目或本地目录。可选的备用清单位于 `%LOCALAPPDATA%\VibeCraft\projects.json`，示例为 `["D:/code/shop","C:/src/tools"]`。修改后重新启动该实例。
 3. 启动器使用 `%LOCALAPPDATA%\VibeCraft\CodexProfile` 独立配置，可能需要重新登录。运行时仅在 127.0.0.1 的随机端口开放桌面调试，其他本机程序也可能访问，请仅在可信设备使用，使用后完全退出该实例。安装目录是 `%LOCALAPPDATA%\VibeCraft\runtime`，再次安装会保留项目清单。
 4. 非默认安装可设置 `VIBECRAFT_CODEX_APP` 指向桌面程序。诊断时可直接运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\VibeCraft\runtime\scripts\codex-windows.ps1"` 查看日志。
 
@@ -114,7 +123,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-codex-
 
 安装器优先从本机客户端读取 Codex 专用图标，缺少该资源时使用原应用图标。若安装位置特殊，运行安装命令前先设置 `VIBECRAFT_CODEX_APP` 为可执行文件的完整路径。启动器图标只影响 Finder 和固定的入口，正在运行的官方客户端仍使用自己的图标。原有命令行启动方式仍可用。
 
-1. 在 `~/Library/Application Support/VibeCraft/projects.json` 写入需要关联的本地 Git 项目绝对路径数组（文件不存在时也能正常启动，只是暂不匹配项目）：
+1. 默认自动识别。如果需要备用清单，可在 `~/Library/Application Support/VibeCraft/projects.json` 写入本地 Git 项目绝对路径数组。
    ```json
    [
      "/path/to/your-project-a",
