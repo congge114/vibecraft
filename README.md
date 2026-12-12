@@ -100,6 +100,8 @@ codex plugin add vibecraft@vibecraft-local
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-codex-windows.ps1
 ```
 
+安装时会优先读取本机客户端内的蓝紫色 Codex 图标，找不到时使用桌面程序图标。再次运行安装命令可刷新快捷方式图标，保留项目清单。
+
 1. 从桌面 **Codex - VibeCraft** 快捷方式启动独立窗口，打开会话右侧总览。原先打开的普通窗口不受影响。保留最小化的 PowerShell 同步窗口。
 2. 在 `%LOCALAPPDATA%\VibeCraft\projects.json` 中登记本地 Git 项目，例如 `["D:/code/shop","C:/src/tools"]`，保存后重新启动该实例。项目以文件夹名匹配，未登记或重名时只显示未关联提示。
 3. 启动器使用 `%LOCALAPPDATA%\VibeCraft\CodexProfile` 独立配置，可能需要重新登录。运行时仅在 127.0.0.1 的随机端口开放桌面调试，其他本机程序也可能访问，请仅在可信设备使用，使用后完全退出该实例。安装目录是 `%LOCALAPPDATA%\VibeCraft\runtime`，再次安装会保留项目清单。
@@ -107,6 +109,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-codex-
 
 #### 方式 C：Codex 桌面版原生右侧栏卡片（macOS）
 可在 Codex / ChatGPT Desktop 对话右侧 **「更改 / 来源」** 下方直接挂载与 Antigravity 同款的 VibeCraft 卡片（含三模式工作区审查、复制全部指令与底部在线检查更新）：
+
+**安装带图标的 Mac 启动器**　用 Node.js 22+，在源码目录执行 `bash scripts/install-codex-macos.sh`。安装后打开 Finder，按 ⇧⌘G 前往 `~/Applications`，双击 **Codex - VibeCraft.app**。可将它拖到 Dock。它使用独立配置，保留已有项目清单。启动日志位于 `~/Library/Application Support/VibeCraft/launcher.log`。
+
+安装器优先从本机客户端读取 Codex 专用图标，缺少该资源时使用原应用图标。若安装位置特殊，运行安装命令前先设置 `VIBECRAFT_CODEX_APP` 为可执行文件的完整路径。启动器图标只影响 Finder 和固定的入口，正在运行的官方客户端仍使用自己的图标。原有命令行启动方式仍可用。
 
 1. 在 `~/Library/Application Support/VibeCraft/projects.json` 写入需要关联的本地 Git 项目绝对路径数组（文件不存在时也能正常启动，只是暂不匹配项目）：
    ```json
