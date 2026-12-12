@@ -335,6 +335,18 @@ test('review-store + hook flow + save-review CLI integrate end-to-end', () => {
     }));
     assert.equal(preExplicit.injectSteps?.length, 1);
     assert.match(preExplicit.injectSteps[0].systemMessage.systemMessage, new RegExp(convId));
+
+    // SessionStart should persist workspaceRoot for a brand-new 0-edit conversation
+    const freshConvId = '33333333-4444-5555-6666-777777777777';
+    const freshBrain = join(appData, 'brain', freshConvId);
+    mkdirSync(freshBrain, { recursive: true });
+    execFileSync(process.execPath, [join(PLUGIN_ROOT, 'scripts', 'hook.mjs'), 'SessionStart'], {
+      input: JSON.stringify({ conversationId: freshConvId, artifactDirectoryPath: freshBrain, workspacePaths: [repoDir] }),
+      env,
+      encoding: 'utf8',
+    });
+    const freshTimeline = loadConversationTimeline({ conversationId: freshConvId, artifactDirectoryPath: freshBrain, env });
+    assert.equal(freshTimeline.workspaceRoot, repoDir);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

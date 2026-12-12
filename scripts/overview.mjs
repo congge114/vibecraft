@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { buildLocalFallbackReview } from '../lib/ai-reviewer.mjs';
 import { isValidConversationId } from '../lib/paths.mjs';
 import { loadConversationTimeline } from '../lib/review-store.mjs';
+import { reviewWorkspace } from './overview-review.mjs';
 import { renderOverviewCard } from './overview-card.js';
 import { checkOverviewUpdate, installOverviewUpdate } from './overview-updates.mjs';
 
@@ -23,6 +24,22 @@ const once = process.argv.includes('--once');
 const clear = process.argv.includes('--clear');
 const score = (value) => Number.isFinite(value) ? Math.max(0, Math.min(100, Math.round(value))) : '—';
 const overviewUpdates = { message: '', busy: false, release: null };
+
+const workspaceReviews = new Map();
+
+async function handleReview(id, request) {
+  if (workspaceReviews.get(id)?.busy) return;
+  const state = { busy: true, message: 'AGY 正在读取项目代码…' };
+  workspaceReviews.set(id, state);
+  try {
+    const timeline = loadConversationTimeline({ conversationId: id, onlyLatest: true });
+    state.message = await reviewWorkspace(timeline.workspaceRoot, request);
+  } catch (error) {
+    state.message = error.message;
+  } finally {
+    state.busy = false;
+  }
+}
 
 async function handleUpdate(action) {
   const { release } = overviewUpdates;
@@ -87,6 +104,7 @@ function updateRenderer(endpoint, conversationId, review, interactive) {
         message: overviewUpdates.message,
         busy: overviewUpdates.busy,
         tag: overviewUpdates.release?.tag,
+        workspace: workspaceReviews.get(conversationId) || null,
       } : null;
       const expression = `(${renderOverviewCard})(${JSON.stringify(conversationId)},${JSON.stringify(review)},${JSON.stringify(update)})`;
       socket.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression, returnByValue: true } }));
@@ -146,6 +164,9 @@ if (typeof WebSocket !== 'function') {
       const results = await refresh();
       const action = results.find(result => result.value?.action)?.value.action;
       if (action) void handleUpdate(action);
+      for (const { value } of results) {
+        if (value?.reviewRequest) void handleReview(value.conversationId, value.reviewRequest);
+      }
       const failed = results.find(result => result.status === 'rejected');
       if (failed) throw failed.reason;
       lastError = '';

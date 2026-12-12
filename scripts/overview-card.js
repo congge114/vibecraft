@@ -47,16 +47,109 @@ export function renderOverviewCard(conversationId, review, update) {
   const view = card.shadowRoot;
 
   const action = update ? card.dataset.updateAction : undefined;
+  const reviewRequest = update && card.dataset.conversationId === conversationId ? card.reviewRequest : undefined;
+  delete card.reviewRequest;
   delete card.dataset.updateAction;
-  const signature = JSON.stringify([conversationId, review, update]);
-  if (card.dataset.signature !== signature) {
-    const expanded = new Map(Array.from(view.querySelectorAll('details'), element => [element.dataset.section, element.open]));
-    function paragraph(text, style) {
-      const node = document.createElement('p');
-      node.textContent = text;
-      node.style.cssText = style;
-      return node;
+
+  // Initialize persistent Shadow DOM slots once so polling updates never destroy focused inputs or IME state.
+  if (!view.querySelector('[data-slot="summary"]')) {
+    const styles = document.createElement('style');
+    styles.textContent = [
+      ':host { color-scheme: light dark; }',
+      'button, select, input { font: inherit; color: inherit; box-sizing: border-box; }',
+      'select, input { width: 100%; border: 1px solid color-mix(in srgb, currentColor 24%, transparent); border-radius: 5px; padding: 4px 7px; background: color-mix(in srgb, currentColor 5%, transparent); }',
+      'option { background: Canvas; color: CanvasText; }',
+      'button { cursor: pointer; border: 1px solid color-mix(in srgb, currentColor 32%, transparent); border-radius: 5px; padding: 4px 8px; background: transparent; font-size: 12px; }',
+      'button:hover:not(:disabled) { background: color-mix(in srgb, currentColor 10%, transparent); }',
+      'button:disabled { cursor: default; opacity: .55; }',
+    ].join('\n');
+    const title = document.createElement('h3');
+    title.textContent = 'VibeCraft 改动解释';
+    title.style.cssText = 'margin:0 0 6px;font-size:13px;font-weight:600';
+    const formSlot = document.createElement('div');
+    formSlot.dataset.slot = 'form';
+    const summarySlot = document.createElement('div');
+    summarySlot.dataset.slot = 'summary';
+    const updateSlot = document.createElement('div');
+    updateSlot.dataset.slot = 'updates';
+    view.replaceChildren(styles, title, formSlot, summarySlot, updateSlot);
+  }
+
+  const formSlot = view.querySelector('[data-slot="form"]');
+  const summarySlot = view.querySelector('[data-slot="summary"]');
+  const updateSlot = view.querySelector('[data-slot="updates"]');
+
+  function paragraph(text, style) {
+    const node = document.createElement('p');
+    node.textContent = text;
+    node.style.cssText = style;
+    return node;
+  }
+
+  // 1. Workspace review form: mount once per conversationId; update busy/output in place.
+  if (!update) {
+    formSlot.replaceChildren();
+    delete card.dataset.formConversationId;
+  } else {
+    if (card.dataset.formConversationId !== conversationId || !formSlot.firstElementChild) {
+      const form = document.createElement('form');
+      form.style.cssText = 'display:grid;gap:6px;margin:8px 0 10px;font-size:12px';
+      const mode = document.createElement('select');
+      mode.setAttribute('aria-label', '审查范围');
+      for (const [value, label] of [['all', '整个项目'], ['file', '指定文件'], ['business', '按业务描述']]) {
+        mode.add(new Option(label, value));
+      }
+      const input = document.createElement('input');
+      input.maxLength = 2000;
+      const submit = document.createElement('button');
+      submit.type = 'submit';
+      submit.dataset.role = 'review-submit';
+      const output = document.createElement('div');
+      output.dataset.role = 'review-output';
+      output.style.cssText = 'white-space:pre-wrap;max-height:45vh;overflow:auto;line-height:1.5';
+      output.setAttribute('role', 'status');
+      const draft = card.dataset.conversationId === conversationId && card.reviewDraft || {};
+      mode.value = draft.mode || 'all';
+      function selectMode() {
+        draft.mode = mode.value;
+        input.hidden = mode.value === 'all';
+        input.required = !input.hidden;
+        input.placeholder = mode.value === 'file' ? '文件相对路径，如 src/login.ts' : '例如，订单取消后如何退款？';
+        input.setAttribute('aria-label', input.placeholder);
+        input.value = draft[mode.value] || '';
+        submit.textContent = { all: '审查整个项目', file: '审查这个文件', business: '解释业务代码' }[mode.value];
+        card.reviewDraft = draft;
+      }
+      mode.onchange = selectMode;
+      input.oninput = () => { draft[mode.value] = input.value; };
+      selectMode();
+      form.onsubmit = event => {
+        event.preventDefault();
+        if (!event.isTrusted || submit.disabled || conversationId !== currentId()) return;
+        card.reviewRequest = { mode: mode.value, text: input.value.trim() };
+        submit.disabled = true;
+        output.textContent = '正在提交…';
+      };
+      form.append(mode, input, submit, output);
+      formSlot.replaceChildren(form);
+      card.dataset.formConversationId = conversationId;
     }
+    const submitBtn = formSlot.querySelector('[data-role="review-submit"]');
+    const outputBox = formSlot.querySelector('[data-role="review-output"]');
+    const wsState = update.workspace;
+    if (submitBtn && !card.reviewRequest) {
+      submitBtn.disabled = Boolean(wsState?.busy);
+    }
+    if (outputBox && !card.reviewRequest) {
+      const nextMsg = wsState?.message || '';
+      if (outputBox.textContent !== nextMsg) outputBox.textContent = nextMsg;
+    }
+  }
+
+  // 2. Turn summary slot: re-render only when conversationId or review changes.
+  const summarySig = JSON.stringify([conversationId, review]);
+  if (card.dataset.summarySignature !== summarySig) {
+    const expanded = new Map(Array.from(summarySlot.querySelectorAll('details'), element => [element.dataset.section, element.open]));
     function section(label, items, { count = items.length, open = true } = {}) {
       if (!items.length) return null;
       const group = document.createElement('details');
@@ -80,29 +173,31 @@ export function renderOverviewCard(conversationId, review, update) {
       return group;
     }
 
-    const title = document.createElement('h3');
-    title.textContent = 'VibeCraft 改动解释';
-    title.style.cssText = 'margin:0 0 6px;font-size:13px;font-weight:600';
-    const styles = document.createElement('style');
-    styles.textContent = 'button { font: inherit; cursor: pointer; } button:disabled { cursor: default; opacity: .55; }';
-    view.replaceChildren(styles, title);
+    summarySlot.replaceChildren();
     if (review) {
-      view.append(
+      summarySlot.append(
         paragraph(review.headline, 'margin:0 0 5px;font-size:13px'),
         paragraph(review.scores, 'margin:0 0 5px;font-size:12px;opacity:.85'),
         paragraph(review.details, 'margin:0;font-size:12px;opacity:.75'),
       );
-      if (review.summary) view.append(paragraph(review.summary, 'margin:8px 0 0;font-size:12px;line-height:1.5'));
+      if (review.summary) summarySlot.append(paragraph(review.summary, 'margin:8px 0 0;font-size:12px;line-height:1.5'));
       const groups = [
         section('改动要点', review.highlights),
         section('审查建议', review.findings),
         section('涉及文件', review.files, { count: review.fileCount, open: review.fileCount <= 6 }),
         section('评分依据', review.notes.map(title => ({ title })), { open: false }),
       ];
-      view.append(...groups.filter(Boolean));
+      summarySlot.append(...groups.filter(Boolean));
     } else {
-      view.append(paragraph('本会话暂无代码改动。', 'margin:0;font-size:12px;opacity:.75'));
+      summarySlot.append(paragraph('本会话暂无代码改动。', 'margin:0;font-size:12px;opacity:.75'));
     }
+    card.dataset.summarySignature = summarySig;
+  }
+
+  // 3. Bottom update controls slot: re-render only when update status changes.
+  const updateSig = update ? JSON.stringify([update.message, update.busy, update.tag]) : 'none';
+  if (card.dataset.updateSignature !== updateSig) {
+    updateSlot.replaceChildren();
     if (update) {
       const controls = document.createElement('div');
       controls.style.cssText = 'margin-top:10px;display:flex;align-items:center;gap:6px;flex-wrap:wrap';
@@ -115,7 +210,6 @@ export function renderOverviewCard(conversationId, review, update) {
         node.type = 'button';
         node.textContent = label;
         node.disabled = update.busy;
-        node.style.cssText = 'border:1px solid currentColor;border-radius:5px;padding:3px 7px;color:inherit;background:transparent;font-size:12px';
         node.addEventListener('click', event => {
           if (!event.isTrusted) return;
           if (request === 'install' && node.dataset.confirm !== 'yes') {
@@ -133,11 +227,12 @@ export function renderOverviewCard(conversationId, review, update) {
       controls.append(button('检查更新', 'check'));
       if (update.tag) controls.append(button(`安装 ${update.tag}`, 'install'));
       controls.append(status);
-      view.append(controls);
+      updateSlot.append(controls);
     }
-    card.dataset.signature = signature;
-    card.dataset.conversationId = conversationId;
+    card.dataset.updateSignature = updateSig;
   }
+
+  card.dataset.conversationId = conversationId;
 
   // The app can change conversations before the next local refresh.
   if (!globalThis.__vibecraftOverviewObserver) {
@@ -147,5 +242,5 @@ export function renderOverviewCard(conversationId, review, update) {
     });
     globalThis.__vibecraftOverviewObserver.observe(document.body, { childList: true, subtree: true });
   }
-  return { overview: true, rendered: true, action };
+  return { overview: true, rendered: true, action, conversationId, reviewRequest };
 }

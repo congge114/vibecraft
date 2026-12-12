@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { recordHookEdit } from '../lib/review-store.mjs';
 import { startStandaloneServer } from '../sidecars/turn-lens/main.mjs';
 import { checkOverviewUpdate, installOverviewUpdate } from '../scripts/overview-updates.mjs';
+import { reviewWorkspace } from '../scripts/overview-review.mjs';
 
 test('Overview selects stable updates and only installs the checked tag and version', async () => {
   const target = mkdtempSync(join(tmpdir(), 'vibecraft-update-test-'));
@@ -52,6 +53,46 @@ test('Overview selects stable updates and only installs the checked tag and vers
     assert.match((await checkOverviewUpdate(options)).message, /已是最新版本/);
   } finally {
     rmSync(target, { recursive: true, force: true });
+  }
+});
+
+test('Overview workspace review validates paths, supports all 3 modes, and tolerates trailing non-JSON stream lines', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'vibecraft-review-test-'));
+  try {
+    mkdirSync(join(cwd, 'src'), { recursive: true });
+    writeFileSync(join(cwd, 'src', 'app.js'), 'export const ok = 1;\n');
+    const prompts = [];
+    const mockCommand = async (bin, args) => {
+      assert.equal(bin, 'agy');
+      prompts.push(args.at(-1));
+      return {
+        stdout: [
+          JSON.stringify({ event: 'step', text: 'scanning' }),
+          JSON.stringify({ result: { status: 'SUCCESS', response: '审查完成：无严重问题。' } }),
+          'trailing non-json log line',
+        ].join('\n'),
+      };
+    };
+
+    await assert.rejects(reviewWorkspace('', { mode: 'all' }, mockCommand), /尚未识别当前会话的项目目录/);
+    await assert.rejects(reviewWorkspace(cwd, { mode: 'file', text: '../secret.txt' }, mockCommand), /找不到该项目内的文件/);
+    await assert.rejects(reviewWorkspace(cwd, { mode: 'file', text: '/etc/passwd' }, mockCommand), /相对路径/);
+    await assert.rejects(reviewWorkspace(cwd, { mode: 'business', text: '' }, mockCommand), /业务描述/);
+    await assert.rejects(reviewWorkspace(cwd, { mode: 'unknown' }, mockCommand), /未知的审查类型/);
+
+    const allRes = await reviewWorkspace(cwd, { mode: 'all' }, mockCommand);
+    const fileRes = await reviewWorkspace(cwd, { mode: 'file', text: 'src/app.js' }, mockCommand);
+    const bizRes = await reviewWorkspace(cwd, { mode: 'business', text: '用户登录校验' }, mockCommand);
+    assert.equal(allRes, '审查完成：无严重问题。');
+    assert.equal(fileRes, '审查完成：无严重问题。');
+    assert.equal(bizRes, '审查完成：无严重问题。');
+    assert.match(prompts[1], /src\/app\.js|src\\\\app\.js/);
+    assert.match(prompts[2], /用户登录校验/);
+
+    const enoentCommand = async () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); };
+    await assert.rejects(reviewWorkspace(cwd, { mode: 'all' }, enoentCommand), /无法启动 agy/);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
   }
 });
 

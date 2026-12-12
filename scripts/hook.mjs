@@ -2,7 +2,7 @@
 import { isValidConversationId, PLUGIN_ROOT } from '../lib/paths.mjs';
 import { createSettingsStore } from '../lib/settings.mjs';
 import { cleanUserText } from '../lib/transcript-parser.mjs';
-import { finalizeHookTurn, loadConversationTimeline, recordHookEdit } from '../lib/review-store.mjs';
+import { finalizeHookTurn, loadConversationTimeline, recordConversationWorkspace, recordHookEdit } from '../lib/review-store.mjs';
 import { countProductionChangedLines, evaluateInlineCardInjection, syncTurnReviewArtifact } from '../lib/review-presenter.mjs';
 
 const eventName = process.argv[2] || 'PostToolUse';
@@ -30,7 +30,15 @@ function trySyncArtifact(opts) {
 function handleEvent(name, payload) {
   if (!payload || typeof payload !== 'object') return {};
 
+  if (name === 'SessionStart') {
+    recordConversationWorkspace(payload);
+    return {};
+  }
+
   if (name === 'PreInvocation') {
+    if (payload.invocationNum <= 1) {
+      recordConversationWorkspace(payload);
+    }
     if (payload.invocationNum > 1 || !isValidConversationId(payload.conversationId)) return {};
     const userText = cleanUserText(payload.lastUserInput ?? payload.last_user_input ?? '');
     if (!TURN_LENS_INTENT_RE.test(userText)) return {};
