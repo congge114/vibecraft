@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
 const run = promisify(execFile);
-const repository = 'https://github.com/congge114/vibecraft-updates.git';
+const repository = 'https://github.com/congge114/vibecraft.git';
 const tagPattern = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const installedRoot = resolve(process.env.VIBECRAFT_INSTALL_DIR || join(homedir(), '.gemini', 'config', 'plugins', 'vibecraft'));
 

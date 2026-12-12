@@ -13,7 +13,7 @@ VibeCraft 是一个零运行时第三方依赖的开源代码工艺 Skill + 双�
 2. **Antigravity + Codex 双端右侧栏总览卡片**
    - 无需手动切出对话，直接在右侧栏展示：**一句话改动结论、复用/克制双轴评分、按严重级别排序的审查建议、单条/一键「复制全部指令」、文件列表与内联 Diff 预览**。
    - **内置三模式只读工作区审查**：支持一键审查「整个项目」「指定文件」或按业务描述解读「业务逻辑」，支持「复制结果」与「清空」。
-   - **内置校验式在线更新**：卡片底部「检查更新」读取 [vibecraft-updates](https://github.com/congge114/vibecraft-updates) 稳定标签，自动校验 Tag SHA、`HEAD` 提交一致性与 `plugin.json` 后安装。
+   - **内置校验式在线更新**：卡片底部「检查更新」读取 [congge114/vibecraft](https://github.com/congge114/vibecraft/releases) 稳定标签，自动校验 Tag SHA、`HEAD` 提交一致性与 `plugin.json` 后安装。
 
 3. **Antigravity 与 Codex 能力对比**
 

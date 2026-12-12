@@ -84,7 +84,7 @@ test('Overview selects stable updates and only installs the checked tag and vers
   let refs = '';
   const command = async (name, args) => {
     if (args[0] === 'ls-remote') {
-      assert.equal(args.at(-1), 'https://github.com/congge114/vibecraft-updates.git');
+      assert.equal(args.at(-1), 'https://github.com/congge114/vibecraft.git');
       return { stdout: refs };
     }
     if (args[0] === 'clone') {
