@@ -68,10 +68,11 @@
     codex,
     async timeline(etag) {
       await ready;
-      if (initialTimeline) {
-        const result = initialTimeline;
+      if (initialTimeline && (!etag || initialTimeline.etag !== etag)) {
+        return initialTimeline;
+      }
+      if (initialTimeline && etag && initialTimeline.etag === etag) {
         initialTimeline = undefined;
-        return result;
       }
       if (stopped || !conversationId || !hostCapabilities.serverTools) return { unchanged: true };
       const result = await request('tools/call', {

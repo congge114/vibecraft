@@ -7,8 +7,70 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { recordHookEdit } from '../lib/review-store.mjs';
 import { startStandaloneServer } from '../sidecars/turn-lens/main.mjs';
+import { buildOverviewPayload, toPlainSummary } from '../scripts/overview.mjs';
+import { buildOverviewExpression, renderOverviewCard } from '../scripts/overview-card.js';
 import { checkOverviewUpdate, installOverviewUpdate } from '../scripts/overview-updates.mjs';
 import { reviewWorkspace } from '../scripts/overview-review.mjs';
+
+test('Overview builds a bounded, structured payload for the selected edited turn', () => {
+  assert.equal(toPlainSummary('### 标题\n- **说明**与`代码`\n1. [文档](https://example.com)'), '标题 说明与代码 文档');
+  assert.equal(toPlainSummary('123456', 4), '123…');
+  assert.equal(buildOverviewPayload({ turns: [{ files: [] }] }), null);
+  const finding = {
+    title: '提取校验逻辑',
+    severity: 'medium',
+    axis: 'duplication',
+    file: 'src/app.js',
+    lines: '12–16',
+    explanation: '校验条件重复',
+    suggestion: '复用同一个校验函数',
+    refactorPrompt: '提取并复用校验函数',
+  };
+  const first = {
+    turnIndex: 1,
+    turnKey: 'turn-1',
+    userPrompt: '**更新校验**',
+    files: Array.from({ length: 32 }, (_, index) => ({
+      relPath: index === 0 ? finding.file : `src/file-${index}.js`,
+      action: 'edit',
+      addedLines: 3,
+      removedLines: 1,
+      diffLines: ['@@ -1 +1 @@', '-old', ...Array(40).fill('+' + 'x'.repeat(200))],
+    })),
+    totalAdded: 96,
+    totalRemoved: 32,
+    review: {
+      summary: '- 更新校验规则',
+      craftVerdict: { status: 'watch', cohesionScore: 72, restraintScore: 83 },
+      findings: [finding],
+      fileNotes: { [finding.file]: '使用新规则' },
+    },
+  };
+  const latest = { ...first, turnKey: 'turn-3', turnIndex: 3, files: first.files.slice(0, 1) };
+  const timeline = { latestEditedTurnKey: latest.turnKey, turns: [first, { turnKey: 'turn-2', files: [] }, latest] };
+  const payload = buildOverviewPayload(timeline, first.turnKey);
+  assert.equal(buildOverviewPayload(timeline, 'missing').turnKey, latest.turnKey);
+  assert.equal(payload.turnKey, first.turnKey);
+  assert.deepEqual(payload.turns, [
+    { turnKey: 'turn-3', turnIndex: 3, fileCount: 1 },
+    { turnKey: 'turn-1', turnIndex: 1, fileCount: 32 },
+  ]);
+  assert.deepEqual([payload.cohesionScore, payload.restraintScore], [72, 83]);
+  assert.equal(payload.statusLabel, '有可优化点');
+  assert.equal(payload.userPrompt, '更新校验');
+  assert.equal(payload.summary, '更新校验规则');
+  const { file, lines, ...structuredFinding } = finding;
+  assert.deepEqual(payload.findings, [{ ...structuredFinding, location: `${file}:${lines}` }]);
+  assert.equal(payload.fileCount, 32);
+  assert.equal(payload.files.length, 30);
+  assert.equal(payload.files[0].note, '使用新规则');
+  assert.equal(payload.files[0].diffLines.length, 35);
+  assert.deepEqual(payload.files[0].diffLines.slice(0, 2), ['@@ -1 +1 @@', '-old']);
+  assert.equal(payload.files[0].diffLines[2].length, 160);
+  assert.deepEqual(payload.files[10].diffLines, []);
+  assert.equal(typeof new Function('return ' + renderOverviewCard.toString())(), 'function');
+  assert.equal(typeof new Function('return () => ' + buildOverviewExpression('conv-1', payload, null))(), 'function');
+});
 
 test('Overview selects stable updates and only installs the checked tag and version', async () => {
   const target = mkdtempSync(join(tmpdir(), 'vibecraft-update-test-'));
@@ -39,7 +101,7 @@ test('Overview selects stable updates and only installs the checked tag and vers
     writeFileSync(join(target, 'plugin.json'), manifest('0.9.0'));
     const options = { command, target };
     assert.match((await checkOverviewUpdate(options)).message, /还没有发布版本/);
-    refs = `${otherCommit}\trefs/tags/v1.0.0-beta.1\n${commit}\trefs/tags/v0.10.0\n${otherCommit}\trefs/tags/v0.9.0\n`;
+    refs = `${otherCommit}\trefs/tags/v1.0.0-beta.1\r\n${commit}\trefs/tags/v0.10.0\r\n${otherCommit}\trefs/tags/v0.9.0\r\n`;
     const { release } = await checkOverviewUpdate(options);
     assert.equal(release.tag, 'v0.10.0');
     await assert.rejects(installOverviewUpdate(release, options), /标签已变动/);
@@ -88,6 +150,18 @@ test('Overview workspace review validates paths, supports all 3 modes, and toler
     assert.equal(bizRes, '审查完成：无严重问题。');
     assert.match(prompts[1], /src\/app\.js|src\\\\app\.js/);
     assert.match(prompts[2], /用户登录校验/);
+    assert.match(prompts[0], /不要生成实施计划/);
+    assert.match(prompts[0], /无需调用 MCP/);
+    assert.match(prompts[0], /最终聊天回复中写出完整中文报告/);
+
+    const withResult = result => async () => ({ stdout: JSON.stringify({ event: 'result', result }) });
+    assert.match(await reviewWorkspace(cwd, { mode: 'all' }, withResult({ status: 'SUCCESS', response: '  ' })), /最终聊天回复为空/);
+    assert.match(await reviewWorkspace(cwd, { mode: 'all' }, withResult({ status: 'ERROR', error: '服务不可用' })), /服务不可用/);
+    assert.match(await reviewWorkspace(cwd, { mode: 'all' }, async () => ({ stdout: '' })), /没有发送结束事件/);
+
+    assert.match(await reviewWorkspace(cwd, { mode: 'all' }, withResult({
+      status: 'SUCCESS', response: '', denied_actions: [{ action: 'mcp', display_name: '批量搜索' }],
+    })), /工具权限请求被拒绝.*批量搜索/);
 
     const enoentCommand = async () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); };
     await assert.rejects(reviewWorkspace(cwd, { mode: 'all' }, enoentCommand), /无法启动 agy/);
@@ -131,6 +205,9 @@ test('Turn Lens MCP App serves the right-pane UI and refreshes the requested con
     assert.doesNotMatch(panel.text, /(?:src|href)="\/(preload\.js|app\.js|styles\.css|logo\.svg)"/);
     assert.match(results[3].content[0].text, /1 个文件/);
     assert.equal(results[3]._meta.timeline.turns[0].files[0].relPath, 'sample.js');
+    const overview = buildOverviewPayload(results[3]._meta.timeline);
+    assert.ok(overview.files[0].diffLines.some(line => line.startsWith('+') && line.includes('updated()')),
+      JSON.stringify(results[3]._meta.timeline.turns[0].files[0]));
     assert.match(results[4].content[0].text, /当前会话/);
     assert.deepEqual(results[5]._meta.timeline.turns, []);
     assert.equal(results[6].isError, true);

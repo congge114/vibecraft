@@ -27,6 +27,16 @@ function trySyncArtifact(opts) {
   }
 }
 
+function loadLatestHookTimeline(payload) {
+  return loadConversationTimeline({
+    conversationId: payload.conversationId,
+    artifactDirectoryPath: payload.artifactDirectoryPath,
+    transcriptPath: payload.transcriptPath,
+    workspaceRoot: payload.cwd || payload.workspacePaths?.[0] || '',
+    onlyLatest: true,
+  });
+}
+
 function handleEvent(name, payload) {
   if (!payload || typeof payload !== 'object') return {};
 
@@ -60,12 +70,7 @@ function handleEvent(name, payload) {
   if (name === 'PostInvocation') {
     const settings = createSettingsStore().get();
     if (!settings.syncArtifactCard && !settings.inlineSummaryCard) return {};
-    const timeline = loadConversationTimeline({
-      conversationId: payload.conversationId,
-      artifactDirectoryPath: payload.artifactDirectoryPath,
-      workspaceRoot: payload.cwd || payload.workspacePaths?.[0] || '',
-      onlyLatest: true,
-    });
+    const timeline = loadLatestHookTimeline(payload);
     const currentTurn = timeline.turns?.at(-1);
     if (!currentTurn || !Array.isArray(currentTurn.files) || currentTurn.files.length === 0) return {};
 
@@ -108,12 +113,7 @@ function handleEvent(name, payload) {
     }
     const settings = createSettingsStore().get();
     if (settings.syncArtifactCard) {
-      const timeline = loadConversationTimeline({
-        conversationId: payload.conversationId,
-        artifactDirectoryPath: payload.artifactDirectoryPath,
-        workspaceRoot: payload.cwd || payload.workspacePaths?.[0] || '',
-        onlyLatest: true,
-      });
+      const timeline = loadLatestHookTimeline(payload);
       const richTurn = timeline.turns.find((t) => t.turnKey === turn.turnKey) || turn;
       trySyncArtifact({
         conversationId: payload.conversationId,

@@ -1,13 +1,13 @@
 import { execFile } from 'node:child_process';
 import { lstat, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
 const run = promisify(execFile);
 const repository = 'https://github.com/congge114/vibecraft-updates.git';
 const tagPattern = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
-const installedRoot = join(homedir(), '.gemini', 'config', 'plugins', 'vibecraft');
+const installedRoot = resolve(process.env.VIBECRAFT_INSTALL_DIR || join(homedir(), '.gemini', 'config', 'plugins', 'vibecraft'));
 
 function compareVersions(left, right) {
   const a = left.match(tagPattern).slice(1).map(BigInt);
@@ -42,7 +42,7 @@ export async function checkOverviewUpdate({ command = run, target = installedRoo
   const installed = await installedVersion(target);
   const { stdout } = await command('git', ['ls-remote', '--tags', '--refs', repository], { timeout: 12000 });
   const releases = [];
-  for (const line of stdout.split('\n')) {
+  for (const line of stdout.split(/\r?\n/)) {
     const match = line.match(/^([0-9a-f]{40})\trefs\/tags\/(.+)$/);
     if (match && tagPattern.test(match[2])) releases.push({ commit: match[1], tag: match[2] });
   }
@@ -61,8 +61,11 @@ export async function installOverviewUpdate(release, { command = run, target = i
   const stage = await mkdtemp(join(tmpdir(), 'vibecraft-update-'));
   try {
     await command('git', ['clone', '--quiet', '--depth', '1', '--branch', release.tag, '--', repository, stage], { timeout: 45000 });
-    const { stdout } = await command('git', ['-C', stage, 'rev-parse', `refs/tags/${release.tag}`], { timeout: 5000 });
-    if (stdout.trim() !== release.commit) throw new Error('版本标签已变动，请重新检查更新。');
+    const { stdout: tagRefOut } = await command('git', ['-C', stage, 'rev-parse', `refs/tags/${release.tag}`], { timeout: 5000 });
+    if (tagRefOut.trim() !== release.commit) throw new Error('版本标签已变动，请重新检查更新。');
+    const { stdout: headOut } = await command('git', ['-C', stage, 'rev-parse', 'HEAD'], { timeout: 5000 });
+    const { stdout: tagCommitOut } = await command('git', ['-C', stage, 'rev-parse', `refs/tags/${release.tag}^{commit}`], { timeout: 5000 });
+    if (headOut.trim() !== tagCommitOut.trim()) throw new Error('检出提交与发布标签不一致，请重新检查更新。');
     const version = checkedVersion(JSON.parse(await readFile(join(stage, 'plugin.json'), 'utf8')));
     if (compareVersions(version, release.tag) !== 0) throw new Error('插件版本与发布标签不一致。');
     await command('agy', ['plugin', 'validate', stage, '--strict'], { timeout: 15000 });

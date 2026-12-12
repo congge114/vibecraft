@@ -153,6 +153,7 @@ async function handle({ method, params = {} }) {
 }
 
 for await (const line of input) {
+  if (!line.trim()) continue;
   let request;
   let response;
   try {

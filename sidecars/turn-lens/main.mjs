@@ -107,6 +107,7 @@ export function createTurnLensHandlers({
 
       const turns = timeline.turns.map((turn) => ({
         ...turn,
+        files: Array.isArray(turn.files) ? turn.files.map(({ snippets: _snippets, ...file }) => file) : [],
         fallbackReview: turn.review ? null : buildLocalFallbackReview(turn),
       }));
 

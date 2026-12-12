@@ -5,9 +5,9 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { PLUGIN_ROOT } from '../lib/paths.mjs';
+import { PLUGIN_ROOT, isPathInside } from '../lib/paths.mjs';
 import { createSettingsStore, validateBaseUrl } from '../lib/settings.mjs';
-import { cleanUserText, extractToolEdits, parseTranscriptTurns } from '../lib/transcript-parser.mjs';
+import { cleanUserText, extractToolEdits, isEditToolCall, parseTranscriptTurns } from '../lib/transcript-parser.mjs';
 import { analyzeTurnCraft, isAnalyzableCodeFile } from '../lib/craft-analyzer.mjs';
 import { finalizeHookTurn, loadConversationTimeline, recordHookEdit, saveTurnReview } from '../lib/review-store.mjs';
 import { buildLocalFallbackReview, normalizeReviewPayload, requestByokReview } from '../lib/ai-reviewer.mjs';
@@ -569,6 +569,102 @@ test('P1 failed edits do not resurrect from transcript and invalid turnKey is re
       review: { headline: 'invalid' },
       env,
     }), (err) => err.status === 404);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Audit regression: edit_file Edits[], dryRun apply_edits, --link uninstall, regex comments, and hook-mode line scoping', () => {
+  // 1. edit_file Edits[] & apply_edits dryRun / JSON string edits
+  const multi = extractToolEdits({
+    name: 'edit_file',
+    args: {
+      Path: '/repo/src/m.js',
+      Edits: [
+        { Target: 'a = 1;\n', Replacement: 'a = 2;\n' },
+        { Target: 'b = 1;\n', Replacement: 'b = 2;\n' },
+      ],
+    },
+  }, '/repo');
+  assert.equal(multi.length, 2);
+  assert.equal(isEditToolCall({ name: 'mcp_agy-fast_fast_apply_edits', args: { dryRun: true, edits: [] } }), false);
+  assert.deepEqual(extractToolEdits({
+    name: 'mcp_agy-fast_fast_apply_edits',
+    args: { dryRun: true, edits: [{ path: 'src/a.js', create: 'x' }] },
+  }, '/repo'), []);
+  const strEdits = extractToolEdits({
+    name: 'mcp_agy-fast_fast_apply_edits',
+    args: { edits: JSON.stringify([{ path: 'src/s.js', create: 'export const s = 1;\n' }]) },
+  }, '/repo');
+  assert.equal(strEdits.length, 1);
+
+  // 2. isPathInside handles ..tmp prefix cleanly & --link can uninstall/reinstall
+  const dir = makeTempDir('vibecraft-audit-');
+  try {
+    const repo = join(dir, 'repo');
+    const home = join(dir, 'home');
+    const target = join(home, '.gemini', 'config', 'plugins', 'vibecraft');
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(repo, 'plugin.json'), JSON.stringify({ name: 'vibecraft', version: '0.2.0' }));
+    assert.equal(isPathInside(repo, join(repo, '..tmp')), true);
+    assert.throws(() => assertSafeTargetDir(join(repo, '..tmp'), { repoRoot: repo, home }), /source repository/);
+
+    if (process.platform !== 'win32') {
+      assert.match(runInstaller({ argv: ['--link'], targetDir: target, repoRoot: repo, home }), /Linked/);
+      assert.match(runInstaller({ argv: ['--link'], targetDir: target, repoRoot: repo, home }), /Linked/);
+      assert.match(runInstaller({ argv: ['--uninstall'], targetDir: target, repoRoot: repo, home }), /Uninstalled/);
+    }
+
+    // 3. Hook-mode diff without @@ header locates snippet lines & skips untouched legacy functions + regex literals
+    const codeFile = join(repo, 'regex.js');
+    const legacyLines = [
+      'export function legacyGiant(x) {',
+      '  const urlRe = /^file:\\/\\//i;',
+      '  const slashRe = /(?![/*])/;',
+      ...Array.from({ length: 80 }, (_, idx) => `  const v${idx} = x + ${idx};`),
+      '  return v0;',
+      '}',
+      'export function smallEdited(y) {',
+      '  const updated = y + 42;',
+      '  return updated;',
+      '}',
+    ];
+    writeFileSync(codeFile, legacyLines.join('\n') + '\n');
+    const scoped = analyzeTurnCraft({
+      workspaceRoot: repo,
+      preferRecordedDiff: true,
+      files: [{
+        path: codeFile,
+        relPath: 'regex.js',
+        action: 'edit',
+        addedLines: 2,
+        removedLines: 1,
+        diffPreview: '-  return y;\n+  const updated = y + 42;\n+  return updated;\n+}',
+        snippets: [{ targetSnippet: '  return y;', replacementSnippet: '  const updated = y + 42;\n  return updated;' }],
+      }],
+    });
+    assert.equal(scoped.findings.length, 0, 'untouched giant legacy function with regex literals must not be blamed');
+
+    // Pure deletion edit should not blame whole file
+    const delOnly = analyzeTurnCraft({
+      workspaceRoot: repo,
+      preferRecordedDiff: true,
+      files: [{
+        path: codeFile,
+        relPath: 'regex.js',
+        action: 'edit',
+        addedLines: 0,
+        removedLines: 2,
+        diffPreview: '-  const dead = 1;',
+        snippets: [{ targetSnippet: '  const dead = 1;', replacementSnippet: '' }],
+      }],
+    });
+    assert.equal(delOnly.findings.length, 0, 'pure deletion must not flag untouched functions');
+
+    // 4. validateBaseUrl rejects query/hash consistently
+    assert.throws(() => validateBaseUrl('https://api.openai.com/v1?key=abc'), /查询参数/);
+    assert.throws(() => validateBaseUrl('https://api.openai.com/v1#frag'), /锚点/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

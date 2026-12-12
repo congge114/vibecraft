@@ -183,11 +183,16 @@
   async function sendToCurrentAgent(prompt, successToast) {
     if (!window.sidecar?.agent?.sendMessage || !state.conversationId) {
       if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(prompt);
-        showToast('独立预览模式：已将指令复制到剪贴板');
-      } else {
-        showToast('当前环境不支持直发 Agent，请在对话中手动发起');
+        try {
+          await navigator.clipboard.writeText(prompt);
+          showToast('独立预览模式：已将指令复制到剪贴板');
+          return;
+        } catch {
+          showToast('剪贴板写入受限，请手动复制该重构指令');
+          return;
+        }
       }
+      showToast('当前环境不支持直发 Agent，请在对话中手动发起');
       return;
     }
     try {
@@ -424,13 +429,26 @@
     renderFiles(turn.turnKey, files, activeReview.fileNotes && typeof activeReview.fileNotes === 'object' ? activeReview.fileNotes : {});
   }
 
+  const PROD_CODE_RE = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|swift|c|cc|cpp|cxx|h|hpp|cs|rb|php|vue|svelte|sh|bash|zsh|ps1)$/i;
+  const TEST_PATH_RE = /(?:^|\/)(?:tests?|__tests__|fixtures?|mocks?)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i;
+
+  function countProductionLines(files) {
+    let total = 0;
+    for (const f of Array.isArray(files) ? files : []) {
+      const name = String(f?.relPath || f?.path || '').replace(/\\/g, '/');
+      if (!PROD_CODE_RE.test(name) || TEST_PATH_RE.test(name)) continue;
+      total += (f.addedLines || 0) + (f.removedLines || 0);
+    }
+    return total;
+  }
+
   function maybeTriggerSilentByok(turns, settings) {
     if (!settings || settings.reviewMode !== 'byok-silent' || !settings.byokReady || state.reviewBusy) {
       return;
     }
     const latest = turns.at(-1);
     if (!latest || latest.review || !latest.finalizedAt || latest.editConfidence === 'unconfirmed' || !latest.files?.length) return;
-    const changed = (latest.totalAdded || 0) + (latest.totalRemoved || 0);
+    const changed = countProductionLines(latest.files);
     if (changed < (settings.minChangedLinesForAuto ?? 6)) return;
     const dedupeKey = `${state.conversationId}:${computeEditSignature(latest)}`;
     if (state.autoByokTriggered.has(dedupeKey)) return;
