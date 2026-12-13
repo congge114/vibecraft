@@ -977,3 +977,12 @@ summary:focus-visible {
   font-size: 13px;
   line-height: 1.55;
 }
+
+.verdict-pill.na, .verdict-pill.incomplete {
+  color: var(--vc-muted);
+  background: transparent;
+}
+#sync-status, #workspace-audit-status.refactor { color: var(--vc-alert); }
+.audit-report :is(h4, p, ol, ul) { margin: .45em 0; }
+.audit-report :is(ol, ul) { padding-inline-start: 1.6em; }
+.audit-report code { overflow-wrap: anywhere; }

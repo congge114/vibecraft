@@ -54,12 +54,17 @@ export async function runCodexWorkspaceAudit(root, request, command = run) {
 }
 
 export async function runCodexAuditIntoState(state, root, request, onDone) {
-  const workspace = { busy: true, mode: request.mode, startedAt: Date.now() };
+  const workspace = { status: 'running', busy: true, mode: request.mode, text: request.text || '',
+    startedAt: Date.now(), report: '', error: '', message: '' };
   state.workspace = workspace;
   try {
-    workspace.message = await runCodexWorkspaceAudit(root, request);
+    workspace.report = await runCodexWorkspaceAudit(root, request);
+    workspace.status = 'done';
+    workspace.message = workspace.report;
   } catch (error) {
-    workspace.message = error.message;
+    workspace.status = 'error';
+    workspace.error = error.message;
+    workspace.message = workspace.error;
   } finally {
     workspace.busy = false;
     onDone?.(workspace);

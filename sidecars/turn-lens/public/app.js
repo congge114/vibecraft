@@ -67,9 +67,12 @@
     latestEditedTurnKey: '',
     autoByokTriggered: new Set(),
     toastTimer: null,
+    lastSyncAt: '',
   };
 
   const VERDICT_LABEL = {
+    na: '无适用代码',
+    incomplete: '未能完成体检',
     good: '结构健康',
     watch: '有可优化点',
     refactor: '建议重构',
@@ -145,7 +148,15 @@
   }
 
   function renderMeter(scoreEl, trackEl, fillEl, noteEl, score, note) {
-    const safeScore = Number.isFinite(score) ? Math.max(0, Math.min(100, Math.round(score))) : 0;
+    trackEl.hidden = !Number.isFinite(score);
+    if (trackEl.hidden) {
+      scoreEl.textContent = '—';
+      trackEl.removeAttribute('aria-valuenow');
+      fillEl.style.width = '0%';
+      noteEl.textContent = note || '';
+      return;
+    }
+    const safeScore = Math.max(0, Math.min(100, Math.round(score)));
     const tone = scoreClass(safeScore);
     scoreEl.textContent = `${safeScore} / 100`;
     trackEl.setAttribute('aria-valuenow', String(safeScore));
@@ -292,7 +303,13 @@
   }
 
   function renderFindings(findings, files = []) {
-    els.findingsCount.textContent = String(findings.length);
+    const prompts = findings.map(item => item.refactorPrompt).filter(Boolean);
+    const copyAll = $('copy-prompts');
+    copyAll.hidden = prompts.length <= 1;
+    copyAll.onclick = async () => showToast(await copyText(prompts.map((p, idx) => `${idx + 1}. ${p}`).join('\n')) ? '已复制全部指令' : '复制失败');
+    const turn = getSelectedTurn();
+    const total = turn.review ? turn.review.totalFindings : turn.staticAnalysis?.totalFindings;
+    els.findingsCount.textContent = total > findings.length ? `${findings.length} / 共 ${total}` : String(findings.length);
     els.findingsList.replaceChildren();
     els.findingsEmpty.hidden = findings.length > 0;
 
@@ -352,6 +369,8 @@
   function renderFiles(turnKey, files, fileNotes) {
     els.filesCount.textContent = String(files.length);
     els.filesList.replaceChildren();
+    $('audit-paths').replaceChildren(...files.filter(file => file.action !== 'delete')
+      .map(file => el('option', { value: file.relPath || file.path })));
 
     for (let idx = 0; idx < files.length; idx += 1) {
       const file = files[idx];
@@ -369,7 +388,11 @@
       ]);
 
       const toolbar = el('div', { className: 'file-toolbar' }, [
-        el('span', { className: 'file-badge', text: file.action === 'create' ? '新建文件' : '修改文件' }),
+        el('span', { className: 'file-badge', text: file.action === 'delete' ? '删除文件' : file.action === 'create' ? '新建文件' : '修改文件' }),
+        mcp?.codex && file.action !== 'delete' && el('button', {
+          type: 'button', className: 'link-action', text: '审查此文件',
+          onclick: () => $('workspace-audit-form').audit('file', displayName),
+        }),
         canOpenFile
           ? el('button', {
               type: 'button',
@@ -409,6 +432,7 @@
     if (!turn) {
       els.emptyState.hidden = false;
       els.turnView.hidden = true;
+      $('audit-paths').replaceChildren();
       return;
     }
 
@@ -432,6 +456,11 @@
     els.promptStrip.textContent = turn.userPrompt ? `诉求：${turn.userPrompt}` : '';
     els.promptStrip.hidden = !turn.userPrompt;
 
+    const c = turn.coverage || turn.staticAnalysis?.coverage;
+    const coverage = $('coverage');
+    coverage.hidden = !c || !(c.truncatedFiles || c.skippedUnreadableOrOversizeFiles || c.skippedNonCodeFiles);
+    coverage.textContent = coverage.hidden ? '' :
+      `已加载 ${c.loadedFiles}/${c.totalFiles} 个文件，已分析代码 ${c.analyzedCodeFiles}/${c.candidateCodeFiles}，截断 ${c.truncatedFiles}，非代码 ${c.skippedNonCodeFiles}，不可读或过大 ${c.skippedUnreadableOrOversizeFiles}`;
     const status = verdict.status || 'good';
     els.verdictPill.textContent = VERDICT_LABEL[status] || '结构健康';
     els.verdictPill.className = `verdict-pill ${status}`;
@@ -447,6 +476,7 @@
 
     renderHighlights(Array.isArray(activeReview.changeHighlights) ? activeReview.changeHighlights : []);
     renderFindings(Array.isArray(activeReview.findings) ? activeReview.findings : (turn.staticAnalysis?.findings || []), files);
+    if (status === 'na' || status === 'incomplete') els.findingsEmpty.hidden = true;
     renderFiles(turn.turnKey, files, activeReview.fileNotes && typeof activeReview.fileNotes === 'object' ? activeReview.fileNotes : {});
   }
 
@@ -491,7 +521,10 @@
       if (seq !== state.pollSeq) return;
       if (mcp && data.conversationId && data.conversationId !== mcp.conversationId) return;
       els.liveDot.classList.remove('stale');
-      if (data.unchanged) return;
+      state.lastSyncAt = new Date().toLocaleTimeString();
+      $('sync-status').hidden = true;
+      els.liveDot.setAttribute('aria-label', '已连接');
+      if (data.unchanged) return true;
 
       const prevAutoTarget = state.latestEditedTurnKey || state.turns.at(-1)?.turnKey || '';
       const wasTrackingLatest = !state.selectedTurnKey || state.selectedTurnKey === prevAutoTarget;
@@ -515,8 +548,16 @@
       renderTurnSelect();
       renderSelectedTurn();
       maybeTriggerSilentByok(state.turns, state.settings);
-    } catch {
-      if (seq === state.pollSeq) els.liveDot.classList.add('stale');
+      return true;
+    } catch (error) {
+      if (seq !== state.pollSeq) return;
+      els.liveDot.classList.add('stale');
+      els.liveDot.setAttribute('aria-label', '同步失败');
+      $('sync-status').hidden = false;
+      $('sync-status').textContent = state.lastSyncAt
+        ? `同步失败（上次成功 ${state.lastSyncAt}）· ${error.message}`
+        : `同步失败 · ${error.message}`;
+      return false;
     }
   }
 
@@ -568,9 +609,9 @@
     renderSelectedTurn();
   });
 
-  els.refreshBtn.addEventListener('click', () => {
-    void pollTimeline(true);
-    showToast('已刷新本轮改动');
+  els.refreshBtn.addEventListener('click', async () => {
+    const refreshed = await pollTimeline(true);
+    if (refreshed !== undefined) showToast(refreshed ? '已刷新本轮改动' : '刷新失败');
   });
 
   els.reviewBtn.addEventListener('click', () => {
@@ -646,23 +687,38 @@
     const actions = $('workspace-audit-actions');
     const copyBtn = $('workspace-audit-copy');
     const clearBtn = $('workspace-audit-clear');
+    const retry = $('workspace-audit-retry');
+    let rawReport = '';
+    let lastRequest;
+    form.audit = (scope, text) => {
+      if (button.disabled) return;
+      mode.value = scope;
+      mode.dispatchEvent(new Event('change'));
+      input.value = text;
+      panel.scrollIntoView({ block: 'nearest' });
+      form.requestSubmit();
+    };
+    retry.onclick = () => { if (lastRequest) form.audit(...lastRequest); };
     const fields = {
       all: ['审查整个项目', ''],
       file: ['审查这个文件', '文件相对路径，例如 src/app.js'],
       business: ['解释业务代码', '描述一个业务，例如订单如何退款'],
     };
     copyBtn?.addEventListener('click', async () => {
-      const ok = await copyText(report.textContent || '');
+      const ok = await copyText(rawReport);
       showToast(ok ? '已复制审查结果' : '复制失败');
     });
     clearBtn?.addEventListener('click', () => {
-      report.textContent = '';
+      rawReport = '';
+      report.replaceChildren();
       report.hidden = true;
       if (actions) actions.hidden = true;
       status.hidden = true;
     });
     mode.addEventListener('change', () => {
       const [label, hint] = fields[mode.value];
+      if (mode.value === 'file') input.setAttribute('list', 'audit-paths');
+      else input.removeAttribute('list');
       button.textContent = label;
       input.value = '';
       input.hidden = !hint;
@@ -675,16 +731,25 @@
       if (button.disabled) return;
       button.disabled = mode.disabled = input.disabled = true;
       status.hidden = false;
+      lastRequest = [mode.value, input.value.trim()];
+      status.classList.remove('refactor');
+      rawReport = '';
+      report.replaceChildren();
       status.textContent = '正在审查，完成后报告会显示在这里…';
       report.hidden = true;
       if (actions) actions.hidden = true;
       try {
-        report.textContent = await mcp.auditWorkspace(mode.value, input.value.trim());
-        report.hidden = !report.textContent;
-        if (actions) actions.hidden = !report.textContent;
+        rawReport = await mcp.auditWorkspace(...lastRequest);
+        window.vibecraftMarkdown.renderMarkdown(report, rawReport);
+        report.hidden = actions.hidden = !rawReport;
+        copyBtn.hidden = false;
+        retry.hidden = true;
         status.hidden = true;
       } catch (error) {
+        status.classList.add('refactor');
         status.textContent = error.message;
+        actions.hidden = retry.hidden = false;
+        copyBtn.hidden = true;
       } finally {
         button.disabled = mode.disabled = input.disabled = false;
       }

@@ -61,7 +61,7 @@ function auditResult(name, args) {
   if (name === pollReview) {
     const job = auditJobs.get(args.id);
     return job
-      ? result({ id: job.id, busy: job.busy, report: job.report }, '工作区审查状态。')
+      ? result({ id: job.id, busy: job.busy, status: job.status, report: job.report, error: job.error }, '工作区审查状态。')
       : result(null, '这次审查记录已过期或插件已重启。', true);
   }
   if (typeof args.workspaceRoot !== 'string' || !['all', 'file', 'business'].includes(args.mode)
@@ -71,13 +71,13 @@ function auditResult(name, args) {
   const active = [...auditJobs.values()].find(job => job.root === args.workspaceRoot && job.busy);
   if (active) return result(null, '该项目已有一项审查正在进行。', true);
   if (auditJobs.size >= 32) return result(null, '审查记录已满，请稍后再试。', true);
-  const job = { id: randomUUID(), root: args.workspaceRoot, busy: true, expiresAt: now + 15 * 60_000 };
+  const job = { id: randomUUID(), root: args.workspaceRoot, busy: true, status: 'running', report: '', error: '', expiresAt: now + 15 * 60_000 };
   auditJobs.set(job.id, job);
   void runCodexWorkspaceAudit(args.workspaceRoot, args).then(
-    report => { job.report = report; },
-    error => { job.report = error.message; },
+    report => { job.status = 'done'; job.report = report; },
+    error => { job.status = 'error'; job.error = error.message; },
   ).finally(() => { job.busy = false; });
-  return result({ id: job.id, busy: true }, '已开始审查。');
+  return result({ id: job.id, busy: true, status: job.status, report: '', error: '' }, '已开始审查。');
 }
 
 const codexTools = [
@@ -129,15 +129,16 @@ const resource = { uri, name: 'VibeCraft 改动解释', mimeType };
 const { api, asset } = createTurnLensHandlers();
 
 async function readPanel() {
-  const [html, css, app, logo, bridge] = await Promise.all([
-    asset('/'), asset('/styles.css'), asset('/app.js'), asset('/logo.svg'),
+  const [html, css, markdown, app, logo, bridge] = await Promise.all([
+    asset('/'), asset('/styles.css'), asset('/safe-markdown.js'), asset('/app.js'), asset('/logo.svg'),
     readFile(new URL('../sidecars/turn-lens/public/mcp-bridge.js', import.meta.url), 'utf8'),
   ]);
-  if ([html, css, app, logo].some(file => file.status !== 200)) throw new Error('Turn Lens assets unavailable');
+  if ([html, css, markdown, app, logo].some(file => file.status !== 200)) throw new Error('Turn Lens assets unavailable');
   return html.body
     .replace('<script src="/preload.js"></script>', () => `<script>${codex ? "window.turnLensHost = 'codex';" : ''}${bridge}</script>`)
     .replace('<link rel="stylesheet" href="/styles.css">', () => `<style>${css.body}</style>`)
     .replace('src="/logo.svg"', () => `src="data:image/svg+xml;base64,${Buffer.from(logo.body).toString('base64')}"`)
+    .replace('<script src="/safe-markdown.js"></script>', () => `<script>${markdown.body}</script>`)
     .replace('<script src="/app.js"></script>', () => `<script>${app.body}</script>`);
 }
 
@@ -204,7 +205,7 @@ async function handle({ method, params = {} }) {
       return {
         protocolVersion: protocolVersions.has(params.protocolVersion) ? params.protocolVersion : '2025-11-25',
         capabilities: { tools: {}, resources: {} },
-        serverInfo: { name: 'vibecraft-turn-lens', version: '0.3.0' },
+        serverInfo: { name: 'vibecraft-turn-lens', version: '0.3.4' },
       };
     case 'ping': return {};
     case 'tools/list': return { tools: codex ? codexTools : tools };

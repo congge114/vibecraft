@@ -14,6 +14,7 @@ const CSP = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-
 const ASSETS = new Map([
   ['/', ['./public/index.html', 'text/html; charset=utf-8', true]],
   ['/styles.css', ['./public/styles.css', 'text/css; charset=utf-8', false]],
+  ['/safe-markdown.js', ['../../lib/safe-markdown.mjs', 'application/javascript; charset=utf-8', false]],
   ['/app.js', ['./public/app.js', 'application/javascript; charset=utf-8', false]],
   ['/logo.svg', ['../../assets/logo.svg', 'image/svg+xml', false]],
 ]);
@@ -62,7 +63,7 @@ export function createTurnLensHandlers({
   getDefaultConversationId = () => env.ANTIGRAVITY_CONVERSATION_ID || '',
   fetchImpl = globalThis.fetch,
 } = {}) {
-  const version = env.VIBECRAFT_VERSION || '0.3.0';
+  const version = env.VIBECRAFT_VERSION || '0.3.4';
   const inflightReviews = new Map();
 
   const handlers = {
@@ -213,9 +214,13 @@ export function createTurnLensHandlers({
     const [relativePath, contentType, isHtml] = entry;
     const headers = isHtml ? { 'Content-Security-Policy': CSP } : {};
     try {
+      let body = await readFile(new URL(relativePath, import.meta.url), 'utf8');
+      if (path === '/safe-markdown.js') {
+        body = body.replace(/^export /gm, '') + '\nwindow.vibecraftMarkdown = { appendInline, renderMarkdown };';
+      }
       return {
         status: 200,
-        body: await readFile(new URL(relativePath, import.meta.url), 'utf8'),
+        body,
         contentType,
         headers,
       };

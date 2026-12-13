@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runCodexWorkspaceAudit } from '../scripts/codex-workspace-audit.mjs';
+import { runCodexWorkspaceAudit, runCodexAuditIntoState } from '../scripts/codex-workspace-audit.mjs';
 import { fileURLToPath } from 'node:url';
 import { recordHookEdit } from '../lib/review-store.mjs';
 import { startStandaloneServer } from '../sidecars/turn-lens/main.mjs';
@@ -282,6 +282,31 @@ test('Codex thread entrypoint reviews a local Git workspace and detects later ed
     assert.match(panel.contents[0].text, /id="workspace-audit-form"/);
     assert.equal(expired.isError, true);
     assert.equal(result._meta.timeline.turns[0].totalAdded, 3);
+    const turn = result._meta.timeline.turns[0];
+    assert.ok(turn.coverage.loadedFiles > 0);
+    assert.deepEqual(turn.coverage, turn.staticAnalysis.coverage);
+    assert.equal('enrichedFiles' in turn.staticAnalysis, false);
+    const html = panel.contents[0].text;
+    assert.ok(html.includes('window.vibecraftMarkdown ='));
+    assert.ok(html.indexOf('window.vibecraftMarkdown =') < html.indexOf('window.vibecraftMarkdown.renderMarkdown'));
+    const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(match => match[1]);
+    for (const script of scripts) assert.doesNotThrow(() => new Function(script));
+    const createElement = localName => ({
+      localName, children: [],
+      append(child) { this.children.push(child); },
+      replaceChildren() { this.children = []; },
+    });
+    const host = {};
+    const markdown = scripts.find(script => script.includes('window.vibecraftMarkdown ='));
+    new Function('window', 'document', markdown)(host, { createElement, createTextNode: text => text });
+    const output = createElement('div');
+    host.vibecraftMarkdown.renderMarkdown(output, '# **标题**\n- `代码`\n2. 条目\n<img src=x>');
+    assert.deepEqual(output.children.map(node => node.localName), ['h4', 'ul', 'ol', 'p']);
+    assert.equal(output.children[0].children[0].textContent, '标题');
+    assert.equal(output.children[1].children[0].children[0].localName, 'code');
+    assert.equal(output.children[3].children[0], '<img src=x>');
+    assert.match(html, /复制全部指令/);
+    assert.match(html, /审查此文件/);
     const request = ['tools/call', {
       name: 'refresh_workspace_review', arguments: { workspaceRoot: cwd, etag: result._meta.timeline.etag },
     }];
@@ -366,4 +391,42 @@ test('Codex project detection and mounting follow the visible thread, even if th
     // Stop at the conversation guard, before writing to the DOM.
     assert.equal(render(document, { pathname: '/c/other' }).overview, index !== -1);
   }
+});
+
+test('overview preserves fallback coverage and serializes both Markdown helpers', () => {
+  const coverage = { totalFiles: 9, loadedFiles: 1, truncatedFiles: 8 };
+  const payload = buildOverviewPayload({ turns: [{
+    turnKey: 'workspace', files: [{ path: 'x.js' }], coverage,
+    staticAnalysis: { totalFindings: 17 },
+    fallbackReview: {
+      headline: '本地检查', summary: '仅检查部分文件',
+      craftVerdict: { status: 'incomplete', cohesionScore: null, restraintScore: null },
+    },
+  }] });
+  assert.equal(payload.headline, '本地检查');
+  assert.equal(payload.summary, '仅检查部分文件');
+  assert.equal(payload.statusLabel, '未能完成体检');
+  assert.equal(payload.cohesionScore, '—');
+  assert.equal(payload.totalFindings, 17);
+  assert.deepEqual(payload.coverage, coverage);
+  const expression = buildOverviewExpression('conv-1', payload, {});
+  assert.match(expression, /function appendInline/);
+  assert.match(expression, /function renderMarkdown/);
+  assert.match(expression, /复制深度解读指令/);
+  assert.match(expression, /审查此文件/);
+  assert.doesNotMatch(expression, /requestSubmit\(/);
+  assert.doesNotThrow(() => new Function('return () => ' + expression));
+});
+
+test('invalid file audit keeps the failure separate from the report and retains retry input', async () => {
+  const state = {};
+  const request = { mode: 'file', text: '../outside.js' };
+  const task = runCodexAuditIntoState(state, '', request);
+  assert.equal(state.workspace.status, 'running');
+  await task;
+  assert.equal(state.workspace.busy, false);
+  assert.equal(state.workspace.status, 'error');
+  assert.ok(state.workspace.error);
+  assert.equal(state.workspace.report, '');
+  assert.equal(state.workspace.text, request.text);
 });

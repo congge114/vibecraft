@@ -1,3 +1,5 @@
+import { appendInline, renderMarkdown } from '../lib/safe-markdown.mjs';
+
 // Runs in the desktop renderer. Keep the payload as plain text in the DOM.
 
 function currentConversationId() {
@@ -31,7 +33,7 @@ function cardStyles() {
     '.row { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 7px; }',
     '.row select { width: auto; max-width: 100%; }',
     '.pill { border-radius: 4px; padding: 0 5px; background: color-mix(in srgb, currentColor 10%, transparent); }',
-    '.good { color: var(--good); } .watch { color: var(--watch); } .refactor { color: var(--refactor); }',
+    '.na, .incomplete { color: inherit; opacity: .75; } .good { color: var(--good); } .watch { color: var(--watch); } .refactor { color: var(--refactor); }',
     '.muted { opacity: .78; }',
     '.prompt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }',
     '.stack { display: grid; gap: 6px; }',
@@ -88,46 +90,6 @@ function copyButton(label, value) {
     timer = setTimeout(() => { node.textContent = label; }, 1500);
   };
   return node;
-}
-
-function appendInline(node, text) {
-  for (const [index, part] of text.split(/(`[^`]+`|\*\*[^*\n]+\*\*)/g).entries()) {
-    if (!part) continue;
-    const isMarked = index % 2 === 1;
-    if (isMarked && part.startsWith('`') && part.endsWith('`')) {
-      node.append(element('code', part.slice(1, -1)));
-    } else if (isMarked && part.startsWith('**') && part.endsWith('**')) {
-      node.append(element('strong', part.slice(2, -2)));
-    } else {
-      node.append(document.createTextNode(part));
-    }
-  }
-}
-
-function renderOutput(output, message) {
-  output.replaceChildren();
-  let list = null;
-  for (const line of message.split(/\r?\n/)) {
-    const item = line.match(/^\s*(?:[-*+]|\d+[.)])\s+(.+)/);
-    if (item) {
-      const tag = /^\s*[-*+]/.test(line) ? 'ul' : 'ol';
-      if (list?.localName !== tag) {
-        list = element(tag);
-        if (tag === 'ol') list.start = Number.parseInt(line.trim(), 10) || 1;
-        output.append(list);
-      }
-      const row = element('li');
-      appendInline(row, item[1]);
-      list.append(row);
-      continue;
-    }
-    list = null;
-    if (!line.trim()) continue;
-    const heading = line.match(/^\s*#{1,4}\s+(.+)/);
-    const block = element(heading ? 'h4' : 'p');
-    appendInline(block, heading?.[1] || line);
-    output.append(block);
-  }
 }
 
 // Codex retains inactive threads in the DOM. Only use the panel with a visible layout.
@@ -252,6 +214,8 @@ function mountWorkspaceForm(card, formSlot, conversationId) {
   }
   const input = document.createElement('input');
   input.maxLength = 2000;
+  const paths = element('datalist');
+  paths.id = 'audit-paths';
   const submit = document.createElement('button');
   submit.type = 'submit';
   submit.dataset.role = 'review-submit';
@@ -272,7 +236,12 @@ function mountWorkspaceForm(card, formSlot, conversationId) {
     output.hidden = true;
     controls.hidden = true;
   };
-  controls.append(copyButton('复制结果', () => output.message), clearResult);
+  const retry = element('button', '重试');
+  retry.type = 'button';
+  retry.onclick = event => {
+    if (event.isTrusted && form.failedRequest) form.audit(form.failedRequest);
+  };
+  controls.append(copyButton('复制结果', () => output.message), retry, clearResult);
 
   const draft = { mode: 'all' };
   const placeholders = { file: '文件相对路径，如 src/login.ts', business: '例如，订单取消后如何退款？' };
@@ -281,6 +250,8 @@ function mountWorkspaceForm(card, formSlot, conversationId) {
     draft.mode = mode.value;
     input.hidden = mode.value === 'all';
     input.required = !input.hidden;
+    if (mode.value === 'file') input.setAttribute('list', paths.id);
+    else input.removeAttribute('list');
     input.placeholder = placeholders[mode.value] || '';
     input.setAttribute('aria-label', input.placeholder);
     input.value = draft[mode.value] || '';
@@ -291,18 +262,34 @@ function mountWorkspaceForm(card, formSlot, conversationId) {
   input.oninput = () => { draft[mode.value] = input.value; };
   syncMode();
 
-  form.onsubmit = event => {
-    event.preventDefault();
-    if (!event.isTrusted || submit.disabled || conversationId !== currentConversationId()) return;
+  function submitReview(reqMode, reqText) {
+    if (submit.disabled || conversationId !== currentConversationId()) return;
     delete card.clearWorkspaceReview;
-    card.reviewRequest = { mode: mode.value, text: input.value.trim() };
+    card.reviewRequest = { mode: reqMode, text: String(reqText || '').trim() };
     submit.disabled = true;
+    output.classList.remove('refactor');
     output.textContent = '正在提交…';
     output.hidden = false;
     output.message = '正在提交…';
     controls.hidden = true;
+  }
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (!event.isTrusted) return;
+    submitReview(mode.value, input.value);
   };
-  form.append(mode, input, submit, output, controls);
+  form.audit = request => {
+    if (submit.disabled || conversationId !== currentConversationId()) return;
+    const reqMode = ['all', 'file', 'business'].includes(request?.mode) ? request.mode : 'all';
+    const reqText = String(request?.text || '').trim();
+    if (reqMode !== 'all' && !reqText) return;
+    draft[reqMode] = reqText;
+    mode.value = reqMode;
+    syncMode();
+    formSlot.open = true;
+    submitReview(reqMode, reqText);
+  };
+  form.append(mode, input, paths, submit, output, controls);
   formSlot.append(form);
   card.dataset.formConversationId = conversationId;
 }
@@ -318,8 +305,16 @@ function updateWorkspaceForm(card, view, formSlot, conversationId, review, updat
   }
   const submitBtn = formSlot.querySelector('[data-role="review-submit"]');
   const outputBox = formSlot.querySelector('[data-role="review-output"]');
+  const form = formSlot.querySelector('form');
+  const paths = form.querySelector('datalist');
+  const names = (review?.files || []).filter(file => file.action !== 'delete').map(file => file.path);
+  const signature = JSON.stringify(names);
+  if (paths.signature !== signature) {
+    paths.replaceChildren(...names.map(name => new Option(name, name)));
+    paths.signature = signature;
+  }
   const wsState = update.workspace;
-  const autoOpen = String(!review || Boolean(wsState?.busy || wsState?.message || pending.reviewRequest));
+  const autoOpen = String(!review || Boolean(wsState?.busy || wsState?.report || wsState?.error || wsState?.message || pending.reviewRequest));
   if (formSlot.dataset.autoOpen !== autoOpen) {
     formSlot.open = autoOpen === 'true' || formSlot.dataset.userOpen === 'true' || formSlot.contains(view.activeElement);
     formSlot.dataset.autoOpen = autoOpen;
@@ -327,20 +322,33 @@ function updateWorkspaceForm(card, view, formSlot, conversationId, review, updat
   submitBtn.disabled = Boolean(wsState?.busy || pending.reviewRequest);
   const modeLabel = { all: '整个项目', file: '指定文件', business: '按业务描述' }[wsState?.mode];
   const elapsedSec = wsState?.busy && wsState?.startedAt ? Math.max(0, Math.floor((Date.now() - wsState.startedAt) / 1000)) : 0;
-  let nextMsg = wsState?.message || '';
+  const failed = wsState?.status === 'error' && !submitBtn.disabled;
+  form.failedRequest = failed ? wsState : null;
+  let nextMsg = (failed ? wsState.error : wsState?.report) || wsState?.message || '';
   if (pending.clearWorkspaceReview) nextMsg = '';
   else if (wsState?.busy) nextMsg = `${update.codex ? 'Codex' : 'AGY'} 正在审查${modeLabel || '工作区'}${elapsedSec >= 2 ? `（已用 ${elapsedSec}s）` : ''}…`;
   else if (pending.reviewRequest) nextMsg = '正在提交…';
 
-  if (outputBox.message !== nextMsg) {
-    renderOutput(outputBox, nextMsg);
+  outputBox.classList.toggle('refactor', failed);
+  if (outputBox.message !== nextMsg || outputBox.failed !== failed) {
+    outputBox.failed = failed;
+    if (failed) outputBox.textContent = nextMsg;
+    else renderMarkdown(outputBox, nextMsg);
     outputBox.message = nextMsg;
   }
   outputBox.hidden = !nextMsg;
-  formSlot.querySelector('[data-role="review-controls"]').hidden = !nextMsg || submitBtn.disabled;
+  const controls = form.querySelector('[data-role="review-controls"]');
+  controls.hidden = !nextMsg || submitBtn.disabled;
+  controls.children[0].hidden = failed;
+  controls.children[1].hidden = !failed;
 }
 
 function renderMeter(label, score) {
+  if (!Number.isFinite(score)) {
+    const title = element('div', null, 'meter-label');
+    title.append(element('span', label), element('strong', '—', 'muted'));
+    return title;
+  }
   const tone = score >= 75 ? 'good' : score >= 55 ? 'watch' : 'refactor';
   const node = element('div');
   const title = element('div', null, 'meter-label');
@@ -377,7 +385,7 @@ function renderFindingCard(finding) {
   };
   const axis = axisLabels[finding.axis] || finding.axis;
   if (axis) heading.append(element('span', axis, 'pill'));
-  if (finding.location) heading.append(element('span', finding.location, 'pill muted'));
+  if (finding.location) heading.append(copyButton(finding.location, () => finding.location));
   entry.append(heading);
   if (finding.explanation) entry.append(element('p', finding.explanation));
   if (finding.suggestion) entry.append(element('p', finding.suggestion, 'muted'));
@@ -389,7 +397,7 @@ function renderFindingCard(finding) {
   return entry;
 }
 
-function renderFileCard(file, expanded) {
+function renderFileCard(file, expanded, canAudit, snapshot) {
   const entry = element('article', null, 'file');
   const heading = element('div', null, 'row');
   const actionLabel = file.action === 'delete' ? '删除' : ['create', 'created', 'new', 'write', 'add'].includes(file.action) ? '新建' : '修改';
@@ -400,6 +408,17 @@ function renderFileCard(file, expanded) {
     element('span', `-${file.removedLines}`, 'refactor'),
   );
   entry.append(heading);
+  if (canAudit) {
+    const audit = element('button', '审查此文件');
+    audit.type = 'button';
+    audit.disabled = file.action === 'delete';
+    audit.onclick = event => {
+      if (!event.isTrusted) return;
+      entry.getRootNode().querySelector('[data-slot="form"] form')?.audit({ mode: 'file', text: file.path });
+    };
+    heading.append(audit);
+  }
+  if (snapshot) return entry;
   if (file.note) entry.append(element('p', file.note, 'muted'));
   if (!file.diffLines.length) return entry;
   const diff = element('pre', null, 'diff');
@@ -465,22 +484,32 @@ function renderSummaryBody(turnBody, review, expanded, update) {
   turnBody.append(meters);
   if (!snapshot) turnBody.append(meta);
 
+  const c = review.coverage;
+  if (c && (c.truncatedFiles || c.skippedUnreadableOrOversizeFiles || c.skippedNonCodeFiles)) {
+    turnBody.append(element('p', `已加载 ${c.loadedFiles}/${c.totalFiles} 个文件，已分析代码 ${c.analyzedCodeFiles}/${c.candidateCodeFiles}，截断 ${c.truncatedFiles}，非代码 ${c.skippedNonCodeFiles}，不可读或过大 ${c.skippedUnreadableOrOversizeFiles}`, 'muted'));
+  }
+  if (!update?.codex && review.source === 'static') {
+    turnBody.append(copyButton('复制深度解读指令', () =>
+      `[VibeCraft:REVIEW_TURN] 请深度解读本会话第 ${review.turnIndex} 轮改动（turnKey="${review.turnKey}"），检查重复代码和过度设计，引用文件和行号，给出保持接口和行为不变的重构建议。`));
+  }
   if (review.findings.length) {
+    const count = review.totalFindings > review.findings.length
+      ? `${review.findings.length} / 共 ${review.totalFindings}` : review.findings.length;
     const section = element('section', null, 'stack');
     const titleRow = element('div', null, 'row');
-    titleRow.append(element('h4', `审查建议 · ${review.findings.length}`));
+    titleRow.append(element('h4', `审查建议 · ${count}`));
     const prompts = review.findings.map(item => item.refactorPrompt).filter(Boolean);
     if (prompts.length > 1) {
       titleRow.append(copyButton('复制全部指令', () => prompts.map((p, idx) => `${idx + 1}. ${p}`).join('\n')));
     }
     section.append(titleRow, ...review.findings.map(renderFindingCard));
     turnBody.append(update?.codex && review.findings.length > 2
-      ? renderDisclosure('展开审查建议 · ' + review.findings.length, 'findings', section, expanded)
+      ? renderDisclosure('展开审查建议 · ' + count, 'findings', section, expanded)
       : section);
   }
 
   const filesWrap = element('div', null, 'stack');
-  filesWrap.append(...review.files.map(file => snapshot ? element('div', file.path, 'file') : renderFileCard(file, expanded)));
+  filesWrap.append(...review.files.map(file => renderFileCard(file, expanded, update?.canAudit || !update?.codex, snapshot)));
   if (review.fileCount > review.files.length) {
     filesWrap.append(element('p', `总览显示前 ${review.files.length} 个文件`, 'muted'));
   }
@@ -641,7 +670,7 @@ const SERIALIZED_HELPERS = [
   copyTextToClipboard,
   copyButton,
   appendInline,
-  renderOutput,
+  renderMarkdown,
   findOverviewHost,
   ensureOverviewCard,
   ensureCardLayout,

@@ -167,6 +167,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-codex-
 # 运行完整单元测试与 UI / 更新冒烟测试
 npm test
 
+# 只读环境自检（排查 Node、Git、插件、CDP、Codex CLI 与启动器）
+npm run doctor
+
 # 严格校验 Antigravity 插件清单
 agy plugin validate . --strict
 
@@ -203,8 +206,10 @@ vibecraft/
 │   ├── review-presenter.mjs            # 原生 Artifact 文档同步与零 Token 内联卡片渲染
 │   ├── ai-reviewer.mjs                 # BYOK LLM 调用、Schema 校验与本地兜底解释
 │   ├── codex-workspace-review.mjs      # Codex Git 工作区改动分析与预览引擎
+│   ├── safe-markdown.mjs               # 双端共享纯 DOM 安全 Markdown 渲染器
 │   └── workspace-review-task.mjs       # 双端共享三模式只读工作区审查提示构造
 ├── scripts/                            # 钩子、双端总览卡片、MCP 服务与安装脚本
+│   ├── doctor.mjs                      # 只读环境自检 CLI（npm run doctor）
 │   ├── hook.mjs                        # Antigravity 生命周期钩子入口
 │   ├── vibecraft-cli.mjs               # 审查读取 / 写入 / 状态管理 CLI
 │   ├── turn-lens-mcp.mjs               # 双端 MCP App 服务（含 Codex 工作区审查工具）

@@ -39,13 +39,18 @@ function setBounded(map, key, value) {
 
 async function handleReview(id, request, signal) {
   if (workspaceReviews.get(id)?.busy) return;
-  const state = { busy: true, message: '', mode: request.mode, startedAt: Date.now() };
+  const state = { status: 'running', busy: true, mode: request.mode, text: request.text || '',
+    startedAt: Date.now(), report: '', error: '', message: '' };
   setBounded(workspaceReviews, id, state);
   try {
     const timeline = loadConversationTimeline({ conversationId: id, onlyLatest: true });
-    state.message = await reviewWorkspace(timeline.workspaceRoot, request, undefined, { signal });
+    state.report = await reviewWorkspace(timeline.workspaceRoot, request, undefined, { signal });
+    state.status = 'done';
+    state.message = state.report;
   } catch (error) {
-    state.message = error.message;
+    state.status = 'error';
+    state.error = error.message;
+    state.message = state.error;
   } finally {
     state.busy = false;
   }
@@ -71,7 +76,7 @@ export function buildOverviewPayload(timeline, selectedTurnKey = '') {
     || edited.find(item => item.turnKey === timeline.latestEditedTurnKey)
     || edited.reduce((latest, item) => !latest || item.turnIndex > latest.turnIndex ? item : latest, null);
   if (!turn) return null;
-  const review = turn.review || buildLocalFallbackReview(turn);
+  const review = turn.review || turn.fallbackReview || buildLocalFallbackReview(turn);
   const verdict = review.craftVerdict || turn.staticAnalysis || {};
   const status = verdict.status || 'watch';
   const isAI = Boolean(turn.review);
@@ -81,12 +86,12 @@ export function buildOverviewPayload(timeline, selectedTurnKey = '') {
     source: isAI ? 'ai' : 'static',
     sourceLabel: isAI ? 'AI 深度解读' : '静态体检',
     status,
-    statusLabel: { good: '结构健康', watch: '有可优化点', refactor: '建议重构' }[status] || '有可优化点',
+    statusLabel: { na: '无适用代码', incomplete: '未能完成体检', good: '结构健康', watch: '有可优化点', refactor: '建议重构' }[status] || '有可优化点',
     cohesionScore: score(verdict.cohesionScore),
     restraintScore: score(verdict.restraintScore),
     headline: review.headline || '本轮代码改动',
     userPrompt: toPlainSummary(turn.userPrompt || turn.userText, 120),
-    summary: toPlainSummary(isAI ? (review.summary || turn.assistantSummary) : (turn.assistantSummary || review.summary)),
+    summary: toPlainSummary(isAI ? (review.summary || turn.assistantSummary) : (turn.fallbackReview?.summary || turn.assistantSummary || review.summary)),
     addedLines: turn.totalAdded || 0,
     removedLines: turn.totalRemoved || 0,
     turns: edited.slice(-12).reverse().map(({ turnKey, turnIndex, files, savedAt }) => ({ turnKey, turnIndex, fileCount: files.length, ...(savedAt && { savedAt }) })),
@@ -109,6 +114,8 @@ export function buildOverviewPayload(timeline, selectedTurnKey = '') {
       };
     }),
     fileCount: turn.files.length,
+    coverage: turn.coverage || turn.staticAnalysis?.coverage,
+    totalFindings: (!isAI && turn.staticAnalysis?.totalFindings) || review.totalFindings || review.findings?.length || 0,
     findings: (review.findings || []).map(item => ({
       title: item.title,
       severity: item.severity,

@@ -152,7 +152,13 @@ while (transport.running()) {
       pageCount = pages.length;
       console.log('Codex windows', pageCount);
     }
-    for (const page of pages) await update(page.title, await transport.connect(page.targetId));
+    for (const page of pages) {
+      try {
+        await update(page.title, await transport.connect(page.targetId));
+      } catch (error) {
+        console.error('Codex 窗口更新失败', page.targetId, error.message);
+      }
+    }
     lastError = '';
   } catch (error) {
     if (lastError !== error.message) console.error(error.message);

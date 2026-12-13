@@ -11,6 +11,7 @@ import { cleanUserText, extractToolEdits, isEditToolCall, parseTranscriptTurns }
 import { analyzeTurnCraft, isAnalyzableCodeFile } from '../lib/craft-analyzer.mjs';
 import { finalizeHookTurn, loadConversationTimeline, recordHookEdit, saveTurnReview } from '../lib/review-store.mjs';
 import { buildLocalFallbackReview, normalizeReviewPayload, requestByokReview } from '../lib/ai-reviewer.mjs';
+import { analyzeFiles } from '../lib/codex-workspace-review.mjs';
 import { ARTIFACT_FILENAME } from '../lib/review-presenter.mjs';
 import { assertSafeTargetDir, runInstaller } from '../scripts/install.mjs';
 
@@ -713,4 +714,64 @@ test('craft-analyzer expanded rules detect diverse smells and prevent one rule f
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('all unique findings affect saturated scores independently of unrelated files', () => {
+  const files = Array.from({ length: 16 }, (_, i) => ({
+    path: `module${i}.js`, snippets: [`function sum${i}(a,b,c,d,e,f) { return a+b+c+d+e+f; }`],
+  }));
+  const analyze = files => analyzeTurnCraft({ files, recordedOnly: true });
+  const single = analyze([files[0], files[0]]);
+  assert.equal(single.totalFindings, 1);
+  assert.equal(single.restraintScore, 91);
+  const finding = single.findings[0];
+  for (const part of [finding.title, finding.explanation, finding.suggestion, '保持对外行为与接口不变']) {
+    assert.ok(finding.refactorPrompt.includes(part));
+  }
+  const all = analyze(files);
+  assert.equal(all.totalFindings, 16);
+  assert.equal(all.findings.length, 12);
+  assert.equal(all.restraintScore, Math.round(100 - 90 * 160 / 250));
+  assert.equal(all.status, 'refactor');
+  const unrelated = files.map((_, i) => ({ path: `other${i}.js`, snippets: ['const flag = true;'] }));
+  assert.equal(analyze([files[0], ...unrelated]).restraintScore, single.restraintScore);
+});
+
+test('neutral static reviews preserve null scores and disclose skipped files', () => {
+  for (const [path, status, headline] of [['notes.md', 'na', '无适用代码'], ['missing.js', 'incomplete', '未能完成体检']]) {
+    const turn = analyzeFiles('', [{ path }], true, 4);
+    const review = buildLocalFallbackReview(turn);
+    assert.equal(review.headline, headline);
+    assert.equal(review.craftVerdict.status, status);
+    assert.equal(review.craftVerdict.cohesionScore, null);
+    assert.equal(review.craftVerdict.restraintScore, null);
+    assert.match(review.summary, /截断 3/);
+    assert.match(review.summary, /跳过 1/);
+    assert.deepEqual(turn.coverage, {
+      totalFiles: 4, loadedFiles: 1, truncatedFiles: 3, candidateCodeFiles: Number(status === 'incomplete'),
+      analyzedCodeFiles: 0, skippedNonCodeFiles: Number(status === 'na'),
+      skippedUnreadableOrOversizeFiles: Number(status === 'incomplete'),
+    });
+  }
+});
+
+test('workspace previews bound lines and UTF-8 bytes without repeating full diffs', () => {
+  const turn = analyzeFiles('', [
+    { path: 'one.md', diffText: '+行\n'.repeat(500) },
+    { path: 'two.md', diffText: '+' + '行'.repeat(20000) },
+  ], true);
+  assert.equal(turn.files[0].diffPreview.split('\n').length, 140);
+  assert.ok(Buffer.byteLength(turn.files[1].diffPreview) <= 16384);
+  assert.ok(!turn.files[1].diffPreview.includes('�'));
+  assert.ok(!('enrichedFiles' in turn.staticAnalysis));
+  assert.ok(turn.files.every(file => !('diffText' in file)));
+});
+
+test('doctor returns readable text and JSON without starting a model', () => {
+  const run = (...args) => execFileSync(process.execPath, [join(PLUGIN_ROOT, 'scripts/doctor.mjs'), ...args], { encoding: 'utf8' });
+  const { checks } = JSON.parse(run('--json'));
+  for (const name of ['Node.js', 'Git', 'projects.json', 'Codex CLI', 'DevToolsActivePort']) {
+    assert.ok(checks.some(check => check.name === name && typeof check.ok === 'boolean'));
+  }
+  assert.match(run(), /VibeCraft 环境诊断（只读）/);
 });

@@ -44,7 +44,7 @@
   });
 
   const ready = request('ui/initialize', {
-    appInfo: { name: 'VibeCraft Turn Lens', version: '0.3.0' },
+    appInfo: { name: 'VibeCraft Turn Lens', version: '0.3.4' },
     appCapabilities: {},
     protocolVersion: '2026-01-26',
   }).then(({ hostCapabilities: capabilities, hostContext }) => {
@@ -113,6 +113,7 @@
         if (stopped) return '';
         job = await audit('get_workspace_audit', { id: job.id });
       }
+      if (job.status === 'error') throw new Error(job.error || '审查失败');
       return job.report || '';
     },
     async loadWorkspace(path) {
