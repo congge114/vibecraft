@@ -277,7 +277,8 @@
       const filesTag = turn.files?.length
         ? ` · ${turn.files.length} 文件 (+${turn.totalAdded || 0}/-${turn.totalRemoved || 0})`
         : ' · 无改动';
-      const label = `${mcp?.codex ? '工作区' : `第 ${turn.turnIndex} 轮`}${filesTag}`;
+      const modeLabel = { 'recent-commit': '最近提交', 'since-baseline': '自基线以来' };
+      const label = `${mcp?.codex ? (modeLabel[turn.turnKey] || modeLabel[mcp.reviewMode] || '工作区') : `第 ${turn.turnIndex} 轮`}${filesTag}`;
       els.turnSelect.append(el('option', { value: turn.turnKey, text: label }));
     }
     els.turnSelect.value = state.selectedTurnKey || state.latestEditedTurnKey || state.turns.at(-1).turnKey;
@@ -302,16 +303,55 @@
     }
   }
 
+  function ignoreButton(text, payload) {
+    return el('button', { type: 'button', className: 'link-action', text, onclick: async () => {
+      try {
+        if (mcp) await mcp.updateIgnore(payload);
+        else await apiFetch('/api/ignores/update', { method: 'POST', body: { ...payload, conversationId: state.conversationId, workspace: state.workspaceUri } });
+        await pollTimeline(true);
+      } catch (error) { showToast(error.message); }
+    } });
+  }
+
+  function renderFindingDrawers({ turnKey, recheck, ignoreState }) {
+    const check = $('recheck-wrap');
+    check.replaceChildren();
+    check.hidden = !recheck?.items?.length;
+    if (!check.hidden) {
+      const { stillPresent, notDetected, unverified } = recheck.counts;
+      check.append(el('summary', { text: `上轮复查 · 仍存在 ${stillPresent} · 本次未检出 ${notDetected} · 无法确认 ${unverified}` }));
+      for (const item of recheck.items) {
+        check.append(el('p', { text: [item.label, item.title, item.file, item.lines, item.reason].filter(Boolean).join(' · ') }));
+      }
+    }
+    const drawer = $('ignored-wrap');
+    const ignored = ignoreState?.ignoredFindings || [];
+    drawer.replaceChildren();
+    drawer.hidden = !ignored.length;
+    if (drawer.hidden) return;
+    drawer.append(el('summary', { text: `已忽略 ${ignored.length} 条（不计为已解决，评分仍按全量发现计算）` }),
+      ignoreButton('全部恢复', { turnKey, scope: 'all', op: 'restore-all',
+        projectFingerprints: ignored.filter(item => item.ignoreScope === 'project').map(item => item.fingerprint) }));
+    for (const item of ignored) {
+      const label = [item.ignoreScope === 'project' ? '项目' : '本次', item.title, item.file, item.lines].filter(Boolean).join(' · ');
+      drawer.append(el('div', { text: label }, [
+        ignoreButton('恢复', { turnKey, scope: item.ignoreScope, op: 'restore', fingerprint: item.fingerprint }),
+      ]));
+    }
+  }
+
   function renderFindings(findings, files = []) {
+    const turn = getSelectedTurn();
+    renderFindingDrawers(turn);
+    findings = turn.ignoreState?.activeFindings || findings;
     const prompts = findings.map(item => item.refactorPrompt).filter(Boolean);
     const copyAll = $('copy-prompts');
     copyAll.hidden = prompts.length <= 1;
     copyAll.onclick = async () => showToast(await copyText(prompts.map((p, idx) => `${idx + 1}. ${p}`).join('\n')) ? '已复制全部指令' : '复制失败');
-    const turn = getSelectedTurn();
     const total = turn.review ? turn.review.totalFindings : turn.staticAnalysis?.totalFindings;
     els.findingsCount.textContent = total > findings.length ? `${findings.length} / 共 ${total}` : String(findings.length);
     els.findingsList.replaceChildren();
-    els.findingsEmpty.hidden = findings.length > 0;
+    els.findingsEmpty.hidden = findings.length > 0 || turn.ignoreState?.ignoredCount > 0;
 
     const uriByPath = new Map();
     for (const f of files) {
@@ -321,7 +361,21 @@
     }
     const canOpenAux = Boolean(window.sidecar?.ui?.toggleAuxPane);
 
-    for (const item of findings) {
+    for (const group of window.vibecraftFindingGroups.groupFindingsByRule(findings)) {
+      if (group.count === 1) els.findingsList.append(findingCard(group.items[0]));
+      else {
+        const groupPrompts = group.items.map(item => item.refactorPrompt).filter(Boolean);
+        const sev = ['high', 'medium', 'low'].includes(group.severity) ? group.severity : 'medium';
+        els.findingsList.append(el('details', { className: `finding-drawer sev-${sev}` }, [
+          el('summary', { text: `${group.title} ×${group.count} 处` }),
+          el('button', { type: 'button', className: 'link-action', text: '复制本类全部指令', disabled: !groupPrompts.length,
+            onclick: async () => showToast(await copyText(groupPrompts.map((p, idx) => `${idx + 1}. ${p}`).join('\n')) ? '已复制本类指令' : '复制失败') }),
+          ...group.items.map(findingCard),
+        ]));
+      }
+    }
+
+    function findingCard(item) {
       const sev = ['high', 'medium', 'low'].includes(item.severity) ? item.severity : 'medium';
       const loc = item.file ? `${item.file}${item.lines ? `:${item.lines}` : ''}` : '';
       const targetUri = item.file ? uriByPath.get(item.file) : '';
@@ -351,8 +405,12 @@
             },
           })]
         : [];
-      els.findingsList.append(
-        el('article', { className: `finding-item sev-${sev}` }, [
+      const { id, fingerprint, ruleId, file, lines, title } = item;
+      const key = fingerprint || (id != null ? String(id) : '');
+      const base = { turnKey: turn.turnKey, op: 'ignore' };
+      if (key) actions.push(ignoreButton('本次忽略', { ...base, scope: 'turn', entry: { fingerprint: key, ruleId, file, lines, title } }));
+      if (state.workspaceRoot && fingerprint && file && ruleId) actions.push(ignoreButton('项目忽略', { ...base, scope: 'project', entry: { fingerprint, ruleId, file, lines, title } }));
+      return el('article', { className: `finding-item sev-${sev}` }, [
           el('div', { className: 'finding-top' }, [
             el('span', { className: 'finding-title', text: item.title || '代码结构建议' }),
             el('span', { className: 'axis-tag', text: AXIS_LABEL[item.axis] || '代码体检' }),
@@ -361,8 +419,7 @@
           item.explanation ? el('p', { className: 'finding-text', text: item.explanation }) : null,
           item.suggestion ? el('p', { className: 'finding-suggestion', text: `建议：${item.suggestion}` }) : null,
           actions.length ? el('div', { className: 'finding-actions' }, actions) : null,
-        ])
-      );
+        ]);
     }
   }
 
@@ -472,7 +529,7 @@
     coverage.textContent = coverage.hidden ? '' :
       `已加载 ${c.loadedFiles}/${c.totalFiles} 个文件，已分析代码 ${c.analyzedCodeFiles}/${c.candidateCodeFiles}，截断 ${c.truncatedFiles}，非代码 ${c.skippedNonCodeFiles}，不可读或过大 ${c.skippedUnreadableOrOversizeFiles}`;
     const status = verdict.status || 'good';
-    els.verdictPill.textContent = VERDICT_LABEL[status] || '结构健康';
+    els.verdictPill.textContent = turn.ignoreState?.ignoredCount && status === 'good' ? '含已忽略项' : VERDICT_LABEL[status] || '结构健康';
     els.verdictPill.className = `verdict-pill ${status}`;
 
     renderMeter(els.cohesionScore, els.cohesionTrack, els.cohesionFill, els.cohesionNote, verdict.cohesionScore, verdict.cohesionNote);
@@ -543,6 +600,7 @@
       const prevAutoTarget = state.latestEditedTurnKey || state.turns.at(-1)?.turnKey || '';
       const wasTrackingLatest = !state.selectedTurnKey || state.selectedTurnKey === prevAutoTarget;
 
+      state.workspaceRoot = data.workspaceRoot || '';
       state.etag = data.etag || '';
       state.pluginRoot = data.pluginRoot || state.pluginRoot;
       state.settings = data.settings || state.settings;
@@ -716,7 +774,11 @@
     const sha = data.latestCommit?.shortSha || String(data.latestCommit || '').slice(0, 7);
     const working = mcp.reviewMode === 'working';
     $('codex-working').disabled = working || !root;
-    $('codex-recent').disabled = !working || !sha;
+    const canBaseline = Boolean(root) && data.isGitRepo !== false;
+    $('codex-baseline-capture').hidden = !canBaseline || mcp.hasBaseline;
+    $('codex-baseline-view').hidden = $('codex-baseline-clear').hidden = !canBaseline || !mcp.hasBaseline;
+    $('codex-baseline-view').disabled = mcp.reviewMode === 'since-baseline';
+    $('codex-recent').disabled = mcp.reviewMode === 'recent-commit' || !sha;
     $('codex-recent').textContent = sha ? '最近提交 · ' + sha : '最近提交';
     $('view-recent').hidden = !working || !sha || Boolean(data.turns?.length);
     $('view-recent').textContent = '查看最近一次提交 · ' + sha;
@@ -749,6 +811,10 @@
       event.preventDefault();
       void switchProject($('codex-path').value.trim());
     };
+    $('codex-baseline-view').onclick = () => switchProject(null, 'since-baseline');
+    for (const action of ['capture', 'clear']) {
+      $('codex-baseline-' + action).onclick = () => mcp.manageBaseline(action).catch(error => showToast(error.message));
+    }
     $('codex-working').onclick = () => switchProject(null, 'working');
     $('codex-recent').onclick = $('view-recent').onclick = () => switchProject(null, 'recent-commit');
   }
@@ -936,7 +1002,7 @@
         const id = mcp.conversationId;
         attach.hidden = Boolean(id);
         title.textContent = mcp.codex
-          ? (id ? '工作区没有待提交改动' : '加载当前项目的改动')
+          ? (id ? (mcp.reviewMode === 'since-baseline' ? '自基线以来没有改动' : '工作区没有待提交改动') : '加载当前项目的改动')
           : (id ? '本会话还没有代码改动' : '加载当前会话的改动');
         description.textContent = id && !mcp.codex ? emptyDescription : '加载后可在这里查看改动摘要、评分和逐文件差异。';
         if (id !== state.conversationId || (mcp.codex && state.root !== mcp.workspaceRoot)) {

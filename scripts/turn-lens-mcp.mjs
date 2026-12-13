@@ -8,7 +8,9 @@ import { readFile, realpath } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { isValidConversationId } from '../lib/paths.mjs';
 import { loadCodexWorkspaceReview } from '../lib/codex-workspace-review.mjs';
-import { createTurnLensHandlers } from '../sidecars/turn-lens/main.mjs';
+import { captureWorkspaceBaseline, loadBaselineDiffReview } from '../lib/workspace-baseline.mjs';
+import { applyIgnores, loadProjectIgnores } from '../lib/ignore-store.mjs';
+import { createTurnLensHandlers, applyFindingAction, ignoreHash } from '../sidecars/turn-lens/main.mjs';
 
 const codex = process.argv.includes('--codex');
 const uri = codex ? 'ui://vibecraft/codex-review.html' : 'ui://vibecraft/turn-lens.html';
@@ -46,7 +48,7 @@ const tools = [
 ];
 const workspaceSchema = {
   type: 'object',
-  properties: { mode: { type: 'string', enum: ['working', 'recent-commit'] }, workspaceRoot: { type: 'string', description: 'Absolute path of the current local Git workspace' } },
+  properties: { mode: { type: 'string', enum: ['working', 'recent-commit', 'since-baseline'] }, workspaceRoot: { type: 'string', description: 'Absolute path of the current local Git workspace' } },
   additionalProperties: false,
 };
 const startReview = 'start_workspace_audit';
@@ -184,20 +186,56 @@ const codexTools = [
     _meta: { ui: { resourceUri: uri, visibility: ['app'] } },
   },
 ];
+const baselinesByRoot = new Map();
+const codexTurnIgnoresByRoot = new Map();
+function remember(map, root, value, limit) {
+  map.delete(root);
+  map.set(root, value);
+  if (map.size > limit) map.delete(map.keys().next().value);
+}
+
+const ignoreTool = {
+  name: 'update_finding_ignore',
+  description: 'Ignore or restore a finding in the displayed turn or project.',
+  inputSchema: {
+    type: 'object', additionalProperties: false, required: ['turnKey', 'scope', 'op'],
+    properties: {
+      ...(codex ? workspaceSchema.properties : inputSchema.properties),
+      turnKey: { type: 'string' }, scope: { type: 'string', enum: ['turn', 'project', 'all'] },
+      op: { type: 'string', enum: ['ignore', 'restore', 'restore-all'] },
+      entry: { type: 'object' }, fingerprint: { type: 'string' },
+      projectFingerprints: { type: 'array', items: { type: 'string' } },
+    },
+  },
+  annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false },
+  _meta: { ui: { resourceUri: uri, visibility: ['app'] } },
+};
+tools.push(ignoreTool);
+codexTools.push(ignoreTool, {
+  name: 'manage_workspace_baseline',
+  description: 'Capture or clear an in-memory Git baseline.',
+  inputSchema: {
+    ...workspaceSchema, required: ['action'],
+    properties: { workspaceRoot: workspaceSchema.properties.workspaceRoot, action: { type: 'string', enum: ['capture', 'clear'] } },
+  },
+  annotations: { readOnlyHint: true, openWorldHint: false },
+  _meta: { ui: { resourceUri: uri, visibility: ['app'] } },
+});
 const resource = { uri, name: 'VibeCraft 改动解释', mimeType };
 const { api, asset } = createTurnLensHandlers();
 
 async function readPanel() {
-  const [html, css, markdown, app, logo, bridge] = await Promise.all([
-    asset('/'), asset('/styles.css'), asset('/safe-markdown.js'), asset('/app.js'), asset('/logo.svg'),
+  const [html, css, markdown, app, logo, groups, bridge] = await Promise.all([
+    asset('/'), asset('/styles.css'), asset('/safe-markdown.js'), asset('/app.js'), asset('/logo.svg'), asset('/finding-groups.js'),
     readFile(new URL('../sidecars/turn-lens/public/mcp-bridge.js', import.meta.url), 'utf8'),
   ]);
-  if ([html, css, markdown, app, logo].some(file => file.status !== 200)) throw new Error('Turn Lens assets unavailable');
+  if ([html, css, markdown, app, logo, groups].some(file => file.status !== 200)) throw new Error('Turn Lens assets unavailable');
   return html.body
     .replace('<script src="/preload.js"></script>', () => `<script>${codex ? "window.turnLensHost = 'codex';" : ''}${bridge}</script>`)
     .replace('<link rel="stylesheet" href="/styles.css">', () => `<style>${css.body}</style>`)
     .replace('src="/logo.svg"', () => `src="data:image/svg+xml;base64,${Buffer.from(logo.body).toString('base64')}"`)
     .replace('<script src="/safe-markdown.js"></script>', () => `<script>${markdown.body}</script>`)
+    .replace('<script src="/finding-groups.js"></script>', () => `<script>${groups.body}</script>`)
     .replace('<script src="/app.js"></script>', () => `<script>window.buildAuditFixPrompt = ${buildAuditFixPrompt};\n${app.body}</script>`);
 }
 
@@ -213,19 +251,52 @@ function requestRoots() {
   process.stdout.write(JSON.stringify(request) + '\n');
 }
 
-async function workspaceResult(args) {
+async function workspaceResult(args, tool) {
   const workspace = args.workspaceRoot || hostWorkspace || process.env.VIBECRAFT_CODEX_WORKSPACE;
   const content = text => [{ type: 'text', text }];
-  if (!workspace) return { content: content('请加载当前 Codex 项目的 Git 改动。') };
+  if (!workspace) return { ...(tool === ignoreTool.name || tool === 'manage_workspace_baseline' ? { isError: true } : {}), content: content('请加载当前 Codex 项目的 Git 改动。') };
   try {
-    const reviewMode = args.mode === 'recent-commit' ? args.mode : 'working';
-    const timeline = await loadCodexWorkspaceReview(workspace, args.etag, { mode: reviewMode });
+    const root = await realpath(workspace);
+    if (tool === 'manage_workspace_baseline') {
+      if (args.action === 'capture') remember(baselinesByRoot, root, captureWorkspaceBaseline(root), 8);
+      else if (args.action === 'clear') baselinesByRoot.delete(root);
+      else throw new Error('无效的基线操作。');
+    }
+    const baseline = baselinesByRoot.get(root);
+    const reviewMode = tool === 'manage_workspace_baseline'
+      ? (args.action === 'capture' ? 'since-baseline' : 'working')
+      : ['recent-commit', 'since-baseline'].includes(args.mode) ? args.mode : 'working';
+    if (reviewMode === 'since-baseline' && !baseline) throw new Error('请先记录基线。');
+    const memory = codexTurnIgnoresByRoot.get(root) || new Map();
+    let projectIgnores = loadProjectIgnores(root);
+    const suffix = () => ':' + ignoreHash([reviewMode, baseline?.capturedAt, [...memory], projectIgnores]);
+    const tag = suffix();
+    const previous = args.etag?.endsWith(tag) && tool !== ignoreTool.name ? args.etag.slice(0, -tag.length) : '';
+    const timeline = reviewMode === 'since-baseline'
+      ? await loadBaselineDiffReview(baseline, previous)
+      : await loadCodexWorkspaceReview(root, previous, { mode: reviewMode });
+    function filterTurns() {
+      for (const item of timeline.turns || []) {
+        const findings = (item.review || item.fallbackReview)?.findings || item.staticAnalysis?.findings || [];
+        item.ignoreState = applyIgnores(findings, { turnIgnores: memory.get(item.turnKey) || [], projectIgnores });
+      }
+    }
+    filterTurns();
+    if (tool === ignoreTool.name) {
+      applyFindingAction(args, { root, memory, turns: timeline.turns || [] });
+      if (memory.size) remember(codexTurnIgnoresByRoot, root, memory, 16);
+      else codexTurnIgnoresByRoot.delete(root);
+      projectIgnores = loadProjectIgnores(root);
+      filterTurns();
+    }
+    timeline.etag = timeline.unchanged ? args.etag : timeline.etag + suffix();
+    const baselineMeta = timeline.baselineMeta || (baseline ? { capturedAt: baseline.capturedAt, headSha: baseline.headSha } : null);
     const auditHistory = (auditHistoryByRoot.get(timeline.workspaceRoot || workspace) || []).map(auditView);
     const turn = timeline.turns?.[0];
     const text = timeline.unchanged ? '工作区改动已是最新。' : turn
       ? `VibeCraft 工作区审查包含 ${turn.files.length} 个文件（+${turn.totalAdded} / -${turn.totalRemoved}）。`
-      : '当前 Git 工作区没有待提交改动。';
-    return { content: content(text), _meta: { timeline, reviewMode, auditHistory } };
+      : timeline.emptyMessage || (reviewMode === 'since-baseline' ? '自基线以来没有改动。' : '当前 Git 工作区没有待提交改动。');
+    return { content: content(text), _meta: { timeline, reviewMode, auditHistory, hasBaseline: Boolean(baseline), baselineMeta } };
   } catch (error) {
     return { isError: true, content: content(error.cmd ? '读取 Git 工作区改动失败。' : error.message) };
   }
@@ -252,7 +323,7 @@ async function reviewResult(name, args) {
     : '本会话暂无代码改动。';
   return {
     content: content(text),
-    _meta: { timeline: { conversationId, unchanged, etag, turns: editedTurns, latestEditedTurnKey } },
+    _meta: { timeline: { conversationId, workspaceRoot: response.body.workspaceRoot, unchanged, etag, turns: editedTurns, latestEditedTurnKey } },
   };
 }
 
@@ -266,18 +337,22 @@ async function handle({ method, params = {} }) {
       return {
         protocolVersion: protocolVersions.has(params.protocolVersion) ? params.protocolVersion : '2025-11-25',
         capabilities: { tools: {}, resources: {} },
-        serverInfo: { name: 'vibecraft-turn-lens', version: '0.4.0' },
+        serverInfo: { name: 'vibecraft-turn-lens', version: '0.5.0' },
       };
     case 'ping': return {};
     case 'tools/list': return { tools: codex ? codexTools : tools };
     case 'tools/call':
+      if (!codex && params.name === ignoreTool.name) {
+        const response = await api('/api/ignores/update', params.arguments || {});
+        return { isError: response.status !== 200, content: [{ type: 'text', text: response.body.error || '已更新忽略项。' }] };
+      }
       if (codex && params.name === listProjects) {
         const { paths } = readCodexProjects();
         return { content: [{ type: 'text', text: '已登记项目' }], _meta: { projects: paths, ...(hostWorkspace ? { hostWorkspace } : {}) } };
       }
       if (codex && [startReview, pollReview, cancelReview].includes(params.name)) return auditResult(params.name, params.arguments ?? {});
       if (codex && codexTools.some(tool => tool.name === params.name)) {
-        return workspaceResult(params.arguments ?? {});
+        return workspaceResult(params.arguments ?? {}, params.name);
       }
       if (!codex && (params.name === openTool || params.name === refreshTool)) {
         return reviewResult(params.name, params.arguments ?? {});

@@ -1,5 +1,6 @@
 import { buildAuditFixPrompt } from '../lib/workspace-review-task.mjs';
-export const RENDERER_VERSION = '0.4.0-r1';
+import { groupFindingsByRule } from '../lib/finding-groups.mjs';
+export const RENDERER_VERSION = '0.5.0-r1';
 import { appendInline, renderMarkdown } from '../lib/safe-markdown.mjs';
 
 // Runs in the desktop renderer. Keep the payload as plain text in the DOM.
@@ -236,6 +237,7 @@ function mountWorkspaceForm(card, formSlot, conversationId) {
   const submit = document.createElement('button');
   submit.type = 'submit';
   submit.dataset.role = 'review-submit';
+  submit.onclick = event => { if (!event.isTrusted) event.preventDefault(); };
 
   const output = element('div', null, 'output');
   output.dataset.role = 'review-output';
@@ -430,7 +432,7 @@ function renderDisclosure(label, key, content, expanded, defaultOpen = false) {
   return details;
 }
 
-function renderFindingCard(finding) {
+function renderFindingCard(finding, review, card) {
   const entry = element('article', null, 'finding stack');
   const tone = { high: 'refactor', medium: 'watch', low: 'good' }[finding.severity] || 'watch';
   entry.style.setProperty('--severity', `var(--${tone})`);
@@ -449,11 +451,18 @@ function renderFindingCard(finding) {
   entry.append(heading);
   if (finding.explanation) entry.append(element('p', finding.explanation));
   if (finding.suggestion) entry.append(element('p', finding.suggestion, 'muted'));
-  if (finding.refactorPrompt) {
-    const actions = element('div', null, 'row');
-    actions.append(copyButton('复制重构指令', () => finding.refactorPrompt));
-    entry.append(actions);
-  }
+  const actions = element('div', null, 'row');
+  if (finding.refactorPrompt) actions.append(copyButton('复制重构指令', () => finding.refactorPrompt));
+  const { id, fingerprint, ruleId, file, lines, title } = finding;
+  const key = fingerprint || (id != null ? String(id) : '');
+  const ignore = scope => {
+    card.ignoreAction = { op: 'ignore', scope, turnKey: review.turnKey, entry: { fingerprint: scope === 'project' ? fingerprint : key, ruleId, file, lines, title } };
+  };
+  const once = trustedButton('本次忽略', () => ignore('turn'));
+  once.disabled = !key;
+  actions.append(once);
+  if (review.canProjectIgnore && ruleId && fingerprint && file) actions.append(trustedButton('项目忽略', () => ignore('project')));
+  entry.append(actions);
   return entry;
 }
 
@@ -495,8 +504,8 @@ function syncTurnHeader(turnHeader, conversationId, review, update, selectedTurn
   const turnsSig = JSON.stringify([conversationId, review?.turns]);
   if (turnSelect.dataset.signature !== turnsSig) {
     turnSelect.replaceChildren(...(review?.turns || []).map(({ turnKey, turnIndex, fileCount, savedAt }) => new Option(
-      savedAt ? `${turnIndex ? '第 ' + turnIndex + ' 轮' : '本地变化'} · ${new Date(savedAt).toLocaleString()}` :
-      turnKey === 'workspace' ? `工作区 · ${fileCount} 文件` : turnKey === 'snapshot' ? '文件快照' : turnKey === 'recent' ? '最近提交' : fileCount ? `第 ${turnIndex} 轮 · ${fileCount} 文件` : `第 ${turnIndex} 轮`,
+      turnKey === 'since-baseline' ? '自基线以来' : savedAt ? `${turnIndex ? '第 ' + turnIndex + ' 轮' : '本地变化'} · ${new Date(savedAt).toLocaleString()}` :
+      turnKey === 'workspace' ? `工作区 · ${fileCount} 文件` : turnKey === 'snapshot' ? '文件快照' : ['recent', 'recent-commit'].includes(turnKey) ? '最近提交' : fileCount ? `第 ${turnIndex} 轮 · ${fileCount} 文件` : `第 ${turnIndex} 轮`,
       turnKey,
     )));
     turnSelect.dataset.signature = turnsSig;
@@ -515,7 +524,7 @@ function syncTurnHeader(turnHeader, conversationId, review, update, selectedTurn
   sourceBadge.className = 'pill muted';
 }
 
-function renderSummaryBody(turnBody, review, expanded, update) {
+function renderSummaryBody(turnBody, review, expanded, update, card) {
   if (update?.context) turnBody.append(element('p', update.context, 'muted'));
   const timestamp = review?.turns?.find(t => t.turnKey === review.turnKey)?.savedAt;
   if (timestamp) turnBody.append(element('p', '本地记录 · ' + new Date(timestamp).toLocaleString(), 'muted'));
@@ -537,7 +546,7 @@ function renderSummaryBody(turnBody, review, expanded, update) {
   meters.append(renderMeter('复用与封装', review.cohesionScore), renderMeter('简洁与克制', review.restraintScore));
   const meta = element('div', null, 'row');
   meta.append(
-    element('span', review.turnIndex === 0 ? '本地变化' : review.turnKey === 'recent' ? '仓库最近提交' : review.turnKey === 'workspace' ? `工作区 · ${review.fileCount} 个文件` : `第 ${review.turnIndex} 轮 · ${review.fileCount} 个文件`, 'muted'),
+    element('span', review.turnKey === 'since-baseline' ? '自基线以来' : ['recent', 'recent-commit'].includes(review.turnKey) ? '仓库最近提交' : review.turnIndex === 0 ? '本地变化' : review.turnKey === 'workspace' ? `工作区 · ${review.fileCount} 个文件` : `第 ${review.turnIndex} 轮 · ${review.fileCount} 个文件`, 'muted'),
     element('span', `+${review.addedLines}`, 'good'),
     element('span', `-${review.removedLines}`, 'refactor'),
   );
@@ -552,6 +561,31 @@ function renderSummaryBody(turnBody, review, expanded, update) {
     turnBody.append(copyButton('复制深度解读指令', () =>
       `[VibeCraft:REVIEW_TURN] 请深度解读本会话第 ${review.turnIndex} 轮改动（turnKey="${review.turnKey}"），检查重复代码和过度设计，引用文件和行号，给出保持接口和行为不变的重构建议。`));
   }
+  if (review.recheck?.items?.length) {
+    const { counts, items } = review.recheck;
+    const list = element('ul');
+    for (const item of items) {
+      list.append(element('li', [item.label, item.title, item.file, item.lines, item.reason].filter(Boolean).join(' · ')));
+    }
+    turnBody.append(renderDisclosure(`上轮复查 · 仍存在 ${counts.stillPresent} · 本次未检出 ${counts.notDetected} · 无法确认 ${counts.unverified}`, 'turn-recheck', list, expanded));
+  }
+  const ignored = review.ignoredFindings || [];
+  if (ignored.length) {
+    const list = element('div', null, 'stack');
+    const turnKey = review.turnKey;
+    list.append(trustedButton('全部恢复', () => {
+      card.ignoreAction = { op: 'restore-all', scope: 'all', turnKey,
+        projectFingerprints: ignored.filter(item => item.ignoreScope === 'project').map(item => item.fingerprint) };
+    }));
+    for (const item of ignored) {
+      const row = element('div', [item.ignoreScope === 'project' ? '项目' : '本次', item.title, item.location].filter(Boolean).join(' · '), 'row');
+      row.append(trustedButton('恢复', () => {
+        card.ignoreAction = { op: 'restore', scope: item.ignoreScope, turnKey, fingerprint: item.fingerprint };
+      }));
+      list.append(row);
+    }
+    turnBody.append(renderDisclosure(`已忽略 ${ignored.length} 条（不计为已解决，评分仍按全量发现计算）`, 'ignored-findings', list, expanded));
+  }
   if (review.findings.length) {
     const count = review.totalFindings > review.findings.length
       ? `${review.findings.length} / 共 ${review.totalFindings}` : review.findings.length;
@@ -562,7 +596,23 @@ function renderSummaryBody(turnBody, review, expanded, update) {
     if (prompts.length > 1) {
       titleRow.append(copyButton('复制全部指令', () => prompts.map((p, idx) => `${idx + 1}. ${p}`).join('\n')));
     }
-    section.append(titleRow, ...review.findings.map(renderFindingCard));
+    section.append(titleRow);
+    for (const group of groupFindingsByRule(review.findings)) {
+      const cards = group.items.map(item => renderFindingCard(item, review, card));
+      if (group.count === 1) section.append(cards[0]);
+      else {
+        const body = element('div', null, 'stack');
+        const groupPrompts = group.items.map(item => item.refactorPrompt).filter(Boolean);
+        const copy = copyButton('复制本类全部指令', () => groupPrompts.map((p, idx) => `${idx + 1}. ${p}`).join('\n'));
+        copy.disabled = !groupPrompts.length;
+        body.append(copy, ...cards);
+        const details = renderDisclosure(`${group.title} ×${group.count} 处`, 'rule-group:' + group.key, body, expanded);
+        const tone = { high: 'refactor', medium: 'watch', low: 'good' }[group.severity] || 'watch';
+        details.className = 'finding';
+        details.style.setProperty('--severity', `var(--${tone})`);
+        section.append(details);
+      }
+    }
     turnBody.append(update?.codex && review.findings.length > 2
       ? renderDisclosure('展开审查建议 · ' + count, 'findings', section, expanded)
       : section);
@@ -600,7 +650,7 @@ function updateSummarySlot(card, summarySlot, conversationId, review, update, sa
   const turnBody = turnHeader.nextElementSibling;
   syncTurnHeader(turnHeader, conversationId, review, update, selectedTurnKey);
 
-  const summarySig = JSON.stringify([conversationId, review, update?.canAudit, update?.context, update?.emptyMessage, update?.latestCommit, update?.reviewMode, update?.duplicateProjects, update?.registerCommand]);
+  const summarySig = JSON.stringify([conversationId, review, update?.canAudit, update?.context, update?.emptyMessage, update?.latestCommit, update?.hasBaseline, update?.baselineMeta, update?.isGitRepo, update?.reviewMode, update?.duplicateProjects, update?.registerCommand]);
   if (card.dataset.summarySignature === summarySig) return;
   const expanded = new Map();
   if (sameConversation && turnBody.dataset.turnKey === review?.turnKey) {
@@ -619,6 +669,18 @@ function updateSummarySlot(card, summarySlot, conversationId, review, update, sa
     }));
     turnBody.append(banner);
   }
+  if (update?.codex && update.canAudit && update.isGitRepo !== false) {
+    const modes = element('div', null, 'row');
+    if (!update.latestCommit && update.reviewMode === 'since-baseline') {
+      modes.append(trustedButton('未提交改动', () => { card.reviewMode = 'working'; }));
+    }
+    if (update.hasBaseline) {
+      const view = trustedButton('自基线以来', () => { card.reviewMode = 'since-baseline'; });
+      view.disabled = update.reviewMode === 'since-baseline';
+      modes.append(view, trustedButton('清除基线', () => { card.baselineAction = 'clear'; }));
+    } else modes.append(trustedButton('记录基线', () => { card.baselineAction = 'capture'; }));
+    turnBody.append(modes);
+  }
   if (update?.codex && update.latestCommit) {
     const sha = update.latestCommit.shortSha || String(update.latestCommit).slice(0, 7);
     const row = element('div', null, 'row');
@@ -626,7 +688,7 @@ function updateSummarySlot(card, summarySlot, conversationId, review, update, sa
     const showRecent = () => { card.reviewMode = 'recent-commit'; };
     const working = trustedButton('未提交改动', () => { card.reviewMode = 'working'; });
     const commit = trustedButton('最近提交 · ' + sha, showRecent);
-    working.disabled = !recent;
+    working.disabled = !recent && update.reviewMode !== 'since-baseline';
     commit.disabled = recent;
     row.append(working, commit);
     if (!review && !recent) row.append(trustedButton('查看最近一次提交 · ' + sha, showRecent));
@@ -645,7 +707,7 @@ function updateSummarySlot(card, summarySlot, conversationId, review, update, sa
   } else if (update?.codex && !update.canAudit && !update.duplicateProjects?.length && update.registerCommand) {
     turnBody.append(copyButton('复制登记命令', () => update.registerCommand));
   }
-  renderSummaryBody(turnBody, review, expanded, update);
+  renderSummaryBody(turnBody, review, expanded, update, card);
   card.dataset.summarySignature = summarySig;
 }
 
@@ -762,7 +824,7 @@ function consumePendingActions(card, allow) {
   if (allow && card.dataset.updateAction) pending.action = card.dataset.updateAction;
   delete card.dataset.updateAction;
   for (const key of ['reviewRequest', 'cancelReview', 'selectHistoryIndex', 'selectedTurnKey',
-    'clearWorkspaceReview', 'selectedProjectRoot', 'reviewMode', 'toggleMute']) {
+    'clearWorkspaceReview', 'selectedProjectRoot', 'reviewMode', 'ignoreAction', 'baselineAction', 'toggleMute']) {
     if (allow && card[key] !== undefined) pending[key] = card[key];
     delete card[key];
   }
@@ -780,6 +842,7 @@ function probeOverviewCard(conversationId, flags) {
 }
 
 const SERIALIZED_HELPERS = [
+  groupFindingsByRule,
   trustedButton,
   buildAuditFixPrompt,
   consumePendingActions,

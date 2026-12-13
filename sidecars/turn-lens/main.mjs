@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto';
+import { applyIgnores, getTurnIgnores, loadProjectIgnores, updateTurnIgnore, addProjectIgnore, removeProjectIgnore } from '../../lib/ignore-store.mjs';
+import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -14,6 +15,7 @@ const CSP = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-
 const ASSETS = new Map([
   ['/', ['./public/index.html', 'text/html; charset=utf-8', true]],
   ['/styles.css', ['./public/styles.css', 'text/css; charset=utf-8', false]],
+  ['/finding-groups.js', ['../../lib/finding-groups.mjs', 'application/javascript; charset=utf-8', false]],
   ['/safe-markdown.js', ['../../lib/safe-markdown.mjs', 'application/javascript; charset=utf-8', false]],
   ['/app.js', ['./public/app.js', 'application/javascript; charset=utf-8', false]],
   ['/logo.svg', ['../../assets/logo.svg', 'image/svg+xml', false]],
@@ -21,6 +23,7 @@ const ASSETS = new Map([
 
 const API_ROUTES = new Map([
   ['/api/health', 'GET'],
+  ['/api/ignores/update', 'POST'],
   ['/api/timeline', 'GET'],
   ['/api/settings', 'GET'],
   ['/api/settings/update', 'POST'],
@@ -56,6 +59,45 @@ function resolveWorkspaceRoot(data = {}) {
   return candidate ? uriToFsPath(candidate) : '';
 }
 
+export function ignoreHash(value) {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 20);
+}
+
+export function applyFindingAction(data, { root, conversationId, env, memory, turns }) {
+  const { op, scope, turnKey, entry, fingerprint, projectFingerprints = [] } = data;
+  const valid = value => typeof value === 'string' && value.trim() && value.length <= 1024;
+  const invalid = () => { throw Object.assign(new Error('无效的忽略操作。'), { status: 400 }); };
+  const turn = turns.find(item => item.turnKey === turnKey);
+  if (!turn || !valid(turnKey) || Object.hasOwn(Object.prototype, turnKey)) invalid();
+  if (op === 'restore-all') {
+    if (scope !== 'all' || !Array.isArray(projectFingerprints) || !projectFingerprints.every(valid)) invalid();
+    const visible = new Set(turn.ignoreState.ignoredFindings.filter(item => item.ignoreScope === 'project').map(item => item.fingerprint));
+    if (memory) memory.delete(turnKey);
+    else updateTurnIgnore({ conversationId, env, turnKey, op });
+    for (const fp of new Set(projectFingerprints)) {
+      if (root && visible.has(fp)) removeProjectIgnore(root, fp, { env });
+    }
+    return;
+  }
+  if (!['turn', 'project'].includes(scope) || !['ignore', 'restore'].includes(op)) invalid();
+  const fp = op === 'ignore' ? entry?.fingerprint : fingerprint;
+  if (!valid(fp)) invalid();
+  if (op === 'ignore' && ['ruleId', 'file', 'lines', 'title'].some(key => entry[key] != null && (typeof entry[key] !== 'string' || entry[key].length > 2048))) invalid();
+  const clean = op === 'ignore' ? { fingerprint: fp, ruleId: entry.ruleId, file: entry.file, lines: entry.lines, title: entry.title } : undefined;
+  if (scope === 'project') {
+    if (!root) invalid();
+    if (op === 'ignore') {
+      if (!valid(entry.ruleId) || !valid(entry.file)) invalid();
+      addProjectIgnore(root, clean, { env });
+    } else removeProjectIgnore(root, fp, { env });
+  } else if (memory) {
+    const items = (memory.get(turnKey) || []).filter(item => item.fingerprint !== fp);
+    if (clean) items.push(clean);
+    if (items.length) memory.set(turnKey, items);
+    else memory.delete(turnKey);
+  } else updateTurnIgnore({ conversationId, env, turnKey, op, entry: clean, fingerprint: fp });
+}
+
 export function createTurnLensHandlers({
   env = process.env,
   standalone = false,
@@ -63,7 +105,7 @@ export function createTurnLensHandlers({
   getDefaultConversationId = () => env.ANTIGRAVITY_CONVERSATION_ID || '',
   fetchImpl = globalThis.fetch,
 } = {}) {
-  const version = env.VIBECRAFT_VERSION || '0.4.0';
+  const version = env.VIBECRAFT_VERSION || '0.5.0';
   const inflightReviews = new Map();
 
   const handlers = {
@@ -79,6 +121,14 @@ export function createTurnLensHandlers({
     '/api/settings/update': async (data) => ({
       settings: settingsStore.update(data),
     }),
+
+    '/api/ignores/update': async data => {
+      const conversationId = data.conversationId || getDefaultConversationId();
+      if (!conversationId || !isValidConversationId(conversationId)) throw Object.assign(new Error('Invalid conversationId'), { status: 400 });
+      const { workspaceRoot, turns } = await handlers['/api/timeline']({ conversationId, workspace: data.workspace });
+      applyFindingAction(data, { root: workspaceRoot, conversationId, env, turns });
+      return { ok: true };
+    },
 
     '/api/timeline': async (data) => {
       const conversationId = String(data.conversationId || getDefaultConversationId() || '').trim();
@@ -102,16 +152,22 @@ export function createTurnLensHandlers({
       }
 
       const timeline = loadConversationTimeline({ conversationId, workspaceRoot, env });
-      const etag = `${timeline.etag}:${settings.reviewMode}:${settings.byokReady ? 1 : 0}`;
+      const projectIgnores = loadProjectIgnores(timeline.workspaceRoot || workspaceRoot, { env });
+      const turnIgnoresByTurn = getTurnIgnores({ conversationId, env });
+      const etag = `${timeline.etag}:${ignoreHash([turnIgnoresByTurn, projectIgnores])}:${settings.reviewMode}:${settings.byokReady ? 1 : 0}`;
       if (data.etag && data.etag === etag) {
         return { conversationId, unchanged: true, etag };
       }
 
-      const turns = timeline.turns.map((turn) => ({
-        ...turn,
-        files: Array.isArray(turn.files) ? turn.files.map(({ snippets: _snippets, ...file }) => file) : [],
-        fallbackReview: turn.review ? null : buildLocalFallbackReview(turn),
-      }));
+      const turns = timeline.turns.map(turn => {
+        const fallbackReview = turn.review ? null : buildLocalFallbackReview(turn);
+        const baseFindings = (turn.review || fallbackReview)?.findings || turn.staticAnalysis?.findings || [];
+        const turnIgnores = turnIgnoresByTurn[turn.turnKey] || [];
+        return {
+          ...turn, fallbackReview, ignoreState: applyIgnores(baseFindings, { turnIgnores, projectIgnores }),
+          files: Array.isArray(turn.files) ? turn.files.map(({ snippets: _snippets, ...file }) => file) : [],
+        };
+      });
 
       return {
         conversationId,
@@ -215,6 +271,9 @@ export function createTurnLensHandlers({
     const headers = isHtml ? { 'Content-Security-Policy': CSP } : {};
     try {
       let body = await readFile(new URL(relativePath, import.meta.url), 'utf8');
+      if (path === '/finding-groups.js') {
+        body = body.replace(/^export /gm, '') + '\nwindow.vibecraftFindingGroups = { groupFindingsByRule };';
+      }
       if (path === '/safe-markdown.js') {
         body = body.replace(/^export /gm, '') + '\nwindow.vibecraftMarkdown = { appendInline, renderMarkdown };';
       }

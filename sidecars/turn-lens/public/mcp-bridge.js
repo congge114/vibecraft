@@ -46,7 +46,7 @@
   });
 
   const ready = request('ui/initialize', {
-    appInfo: { name: 'VibeCraft Turn Lens', version: '0.4.0' },
+    appInfo: { name: 'VibeCraft Turn Lens', version: '0.5.0' },
     appCapabilities: {},
     protocolVersion: '2026-01-26',
   }).then(({ hostCapabilities: capabilities, hostContext }) => {
@@ -65,7 +65,16 @@
   });
   void ready.catch(() => {});
 
+  let hasBaseline = false;
+  let baselineMeta = null;
+  function syncBaseline(meta) {
+    hasBaseline = Boolean(meta.hasBaseline);
+    baselineMeta = meta.baselineMeta || null;
+    Object.assign(meta.timeline, { hasBaseline, baselineMeta });
+  }
+
   function acceptTimeline(timeline, meta) {
+    syncBaseline(meta);
     projectSwitchSeq++;
     reviewMode = meta.reviewMode || timeline.reviewMode || 'working';
     timeline.auditHistory = meta.auditHistory || [];
@@ -79,6 +88,22 @@
     get conversationId() { return conversationId; },
     codex,
     get workspaceRoot() { return workspaceRoot; },
+    get hasBaseline() { return hasBaseline; },
+    get baselineMeta() { return baselineMeta; },
+    async updateIgnore(payload) {
+      await ready;
+      const args = codex ? { workspaceRoot, mode: reviewMode } : { conversationId };
+      const result = await request('tools/call', { name: 'update_finding_ignore', arguments: { ...payload, ...args } });
+      if (result.isError) throw new Error(result.content?.[0]?.text || '更新忽略项失败');
+    },
+    async manageBaseline(action) {
+      const seq = ++projectSwitchSeq;
+      await ready;
+      const result = await request('tools/call', { name: 'manage_workspace_baseline', arguments: { workspaceRoot, action } });
+      if (seq !== projectSwitchSeq) return;
+      if (result.isError || !result._meta?.timeline) throw new Error(result.content?.[0]?.text || '更新基线失败');
+      acceptTimeline(result._meta.timeline, result._meta);
+    },
     get reviewMode() { return reviewMode; },
     setReviewMode(mode) { return this.loadWorkspace(workspaceRoot, mode); },
     async listProjects() {
@@ -115,6 +140,7 @@
       if (result.isError || !result._meta?.timeline) {
         throw new Error(result.content?.[0]?.text || '无法刷新改动解释。');
       }
+      syncBaseline(result._meta);
       return { ...result._meta.timeline, auditHistory: result._meta.auditHistory };
     },
     async requestCurrentConversation() {

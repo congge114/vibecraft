@@ -187,3 +187,45 @@ test('audit cancellation and supersession guard late results and retain three co
   await writeFile(join(cwd, request.text), 'second');
   assert.equal(await refreshAuditStaleness(state.workspace), 'stale');
 });
+
+import { captureWorkspaceBaseline, loadBaselineDiffReview, BASELINE_LIMITS } from '../lib/workspace-baseline.mjs';
+import { readFile as readBaselineFile, symlink as baselineSymlink } from 'node:fs/promises';
+
+test('manual baseline compares dirty content across HEAD movement without changing Git', async t => {
+  const { cwd, base } = await fixture(t);
+  const run = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8' });
+  const commit = () => run('-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'test');
+  const snapshot = async () => [run('rev-parse', 'HEAD'), run('stash', 'list'), await readBaselineFile(join(cwd, '.git/index'))];
+  run('init', '-q');
+  const write = (name, text) => writeFile(join(cwd, name), text);
+  await write('main.js', 'initial();\n');
+  await write('clean.js', 'old();\n');
+  run('add', '.');
+  commit();
+  await write('main.js', 'dirty();\n');
+  await write('same.js', 'same();\n');
+  await write('large.js', 'x'.repeat(BASELINE_LIMITS.maxFileBytes + 1));
+  await write('binary.js', 'a\0b');
+  await writeFile(join(base, 'outside'), 'outside');
+  await baselineSymlink(join(base, 'outside'), join(cwd, 'link.js'));
+  const initial = await snapshot();
+  const baseline = await captureWorkspaceBaseline(cwd);
+  assert.deepEqual(await snapshot(), initial);
+  assert.equal(baseline.skipped.oversize, 1);
+  assert.equal(baseline.skipped.binary, 1);
+  assert.equal(baseline.skipped.unreadable, 1);
+  await write('clean.js', 'changed();\n');
+  run('add', 'clean.js');
+  commit();
+  await write('main.js', 'debugger;\n');
+  const before = await snapshot();
+  const review = await loadBaselineDiffReview(baseline);
+  assert.equal(review.reviewMode, 'since-baseline');
+  assert.equal(review.baselineMeta.skipped.total, 3);
+  const turn = review.turns[0];
+  assert.deepEqual(turn.files.map(f => f.path).sort(), ['clean.js', 'main.js']);
+  assert.match(turn.files.find(f => f.path === 'main.js').diffPreview, /-dirty\(\);/);
+  assert.ok(turn.staticAnalysis.findings.some(f => f.ruleId === 'leftover-debugger'));
+  assert.equal((await loadBaselineDiffReview(baseline, review.etag)).unchanged, true);
+  assert.deepEqual(await snapshot(), before);
+});

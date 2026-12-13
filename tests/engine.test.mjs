@@ -836,3 +836,93 @@ test('audit prompt serializes independently and stages follow stream events only
     { onStage: stage => stages.push(stage) }), 'OK');
   assert.deepEqual(stages, ['正在读取源码', '正在分析代码', '正在整理报告']);
 });
+
+import { groupFindingsByRule } from '../lib/finding-groups.mjs';
+import * as ignores from '../lib/ignore-store.mjs';
+import { evaluateCrossTurnRecheck } from '../lib/turn-recheck.mjs';
+import * as markdown from '../lib/review-presenter.mjs';
+
+test('stable rule fingerprints survive shifts, distinguish occurrences and hide secrets', () => {
+  const secret = 'sk-' + 'a'.repeat(25);
+  const scan = prefix => analyzeTurnCraft({ fullFile: true, recordedOnly: true,
+    files: [{ relPath: './main.js', sourceText: prefix + `const token = "${secret}";\n` + 'debugger;\n'.repeat(15) }] });
+  const a = scan(''), b = scan('\n\n');
+  assert.deepEqual(a.findingFingerprints, b.findingFingerprints);
+  assert.deepEqual(a.fullSourceFiles, ['main.js']);
+  assert.equal(a.findings.length, 12);
+  assert.ok(a.findingFingerprints.length > 12);
+  assert.ok(a.findingFingerprints.some(f => f.endsWith('#2')));
+  assert.ok(a.findings.every(f => f.ruleId && !('anchor' in f) && !('anchorHash' in f)));
+  assert.ok(a.findings.some(f => /^hardcoded-secret::main\.js::[a-f0-9]{12}$/.test(f.fingerprint)));
+  assert.ok(!JSON.stringify([a.findings, a.findingFingerprints]).includes(secret));
+  const finding = { ...a.findings[0], peerFile: 'peer.js' };
+  const normalized = normalizeReviewPayload({ findings: [finding] }, { files: [] }).findings[0];
+  for (const key of ['ruleId', 'fingerprint', 'peerFile']) assert.equal(normalized[key], finding[key]);
+});
+
+test('serialized grouping ranks by highest severity and preserves first appearance', () => {
+  const group = Function('return (' + groupFindingsByRule.toString() + ')')();
+  const groups = group([{ ruleId: 'a', severity: 'low' }, { title: 'b', axis: 'x', severity: 'high' },
+    { ruleId: 'a', severity: 'high' }, { title: 'b', axis: 'y', severity: 'medium' }]);
+  assert.deepEqual(groups.map(g => g.key), ['rule:a', 'title:x:b', 'title:y:b']);
+  assert.equal(groups[0].severity, 'high');
+  assert.equal(groups[0].count, 2);
+});
+
+test('project and turn ignores stay scoped and disclose precedence', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const root = join(dir, 'repo');
+  mkdirSync(root);
+  const conversationId = '11111111-2222-3333-4444-555555555555';
+  const options = { conversationId, artifactDirectoryPath: join(dir, 'brain', conversationId),
+    env: { ANTIGRAVITY_APP_DATA_DIR: dir, PLUGIN_DATA: join(dir, 'plugin_data', 'vibecraft') } };
+  mkdirSync(options.artifactDirectoryPath, { recursive: true });
+  const entry = { fingerprint: 'f', ruleId: 'r', file: 'main.js' };
+  assert.throws(() => ignores.addProjectIgnore(root, {}, options));
+  ignores.addProjectIgnore(root, entry, options);
+  const projectIgnores = ignores.loadProjectIgnores(root, options);
+  assert.equal(projectIgnores.length, 1);
+  assert.equal(projectIgnores[0].fingerprint, entry.fingerprint);
+  assert.equal(projectIgnores[0].ruleId, entry.ruleId);
+  assert.equal(projectIgnores[0].file, entry.file);
+  assert.ok(typeof projectIgnores[0].createdAt === 'string' && projectIgnores[0].createdAt.length > 0);
+  assert.deepEqual(ignores.loadProjectIgnores('', options), []);
+  assert.deepEqual(ignores.loadProjectIgnores(dir + '/other', options), []);
+  assert.deepEqual((await import('node:fs')).readdirSync(root), []);
+  const update = (op, item = entry) => ignores.updateTurnIgnore({ ...options, turnKey: 'one', op, entry: item, fingerprint: item.fingerprint });
+  update('ignore');
+  update('ignore', { id: 'local' });
+  const turnIgnores = ignores.getTurnIgnores(options).one;
+  const summary = ignores.applyIgnores([entry, { id: 'local' }, { id: 'keep' }], { projectIgnores, turnIgnores });
+  assert.deepEqual(summary.ignoredFindings.map(f => f.ignoreScope), ['project', 'turn']);
+  assert.equal(summary.ignoredByProjectCount, 1);
+  assert.equal(summary.ignoredByTurnCount, 1);
+  assert.deepEqual(summary.activeFindings, [{ id: 'keep' }]);
+  update('restore');
+  assert.equal(ignores.getTurnIgnores(options).one.length, 1);
+  update('restore-all');
+  assert.deepEqual(ignores.getTurnIgnores(options), {});
+  ignores.removeProjectIgnore(root, 'f', options);
+  assert.deepEqual(ignores.loadProjectIgnores(root, options), []);
+  ignores.addProjectIgnore(root, entry, options);
+  ignores.clearProjectIgnores(root, options);
+  assert.deepEqual(ignores.loadProjectIgnores(root, options), []);
+});
+
+test('full recheck separates unchanged findings, absent findings and missing evidence', () => {
+  const file = { relPath: 'main.js', sourceText: 'debugger;\nconst x = 1;' };
+  const previous = { turnKey: 'first', turnIndex: 1, staticAnalysis: analyzeTurnCraft({ files: [file], fullFile: true }) };
+  const check = f => evaluateCrossTurnRecheck(previous, { files: [f] });
+  assert.equal(check({ ...file, diffText: '@@ -2 +2 @@\n+const x = 1;' }).items[0].status, 'still-present');
+  assert.equal(check({ ...file, sourceText: 'const x = 1;' }).items[0].status, 'not-detected');
+  assert.equal(check({ ...file, action: 'delete' }).items[0].reason, '该文件本轮已删除');
+  assert.equal(check({ relPath: 'main.js' }).items[0].status, 'unverified');
+  assert.equal(check({ relPath: 'other.js' }).items[0].reason, '本轮未改动该文件');
+  assert.equal(check({ ...file, sourceText: 'x'.repeat(262145) }).items[0].status, 'unverified');
+  const turn = { files: [file], turnIndex: 2, ignoreSummary: { ignoredCount: 2 }, recheck: check(file), review: { findings: [] } };
+  const inlineMd = markdown.renderInlineReviewMarkdown(turn);
+  assert.match(inlineMd, /已忽略 2 条，不计为已解决/);
+  assert.doesNotMatch(inlineMd, /未检测到明显的重复堆积或过度设计问题/);
+  assert.match(markdown.renderArtifactMarkdown(turn), /上轮复查.*仍存在 1/);
+});

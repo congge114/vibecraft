@@ -622,7 +622,21 @@ summary:focus-visible {
   color: var(--vc-muted);
 }
 
+.finding-drawer {
+  margin-block: 8px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+.finding-drawer.sev-high { border-left: 3px solid var(--vc-alert); }
+.finding-drawer.sev-medium { border-left: 3px solid var(--vc-warn); }
+.finding-drawer.sev-low { border-left: 3px solid var(--vc-accent); }
+.finding-drawer summary { cursor: pointer; font-weight: 600; }
+.finding-drawer > * + * { margin-top: 8px; }
+.finding-drawer button { margin-inline-start: 6px; }
 .finding-actions {
+  flex-wrap: wrap;
   display: flex;
   gap: 8px;
   margin-top: 2px;

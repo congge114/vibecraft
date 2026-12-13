@@ -1,3 +1,5 @@
+import { captureWorkspaceBaseline, loadBaselineDiffReview } from '../lib/workspace-baseline.mjs';
+import { addProjectIgnore, removeProjectIgnore, loadProjectIgnores } from '../lib/ignore-store.mjs';
 import { spawn } from 'node:child_process';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -42,11 +44,18 @@ async function refresh(state, threadId, candidates) {
   if (root !== state.timeline?.workspaceRoot) {
     state.reviewMode = 'working';
     state.commitTimeline = null;
+    state.baseline = null;
+    state.baselineTimeline = null;
+  }
+  if (state.reviewMode === 'since-baseline' && state.baseline?.root === root) {
+    const diff = await loadBaselineDiffReview(state.baseline, state.baselineTimeline?.etag);
+    if (!diff.unchanged) state.baselineTimeline = diff;
+    return state.baselineTimeline;
   }
   if (timeline && state.reviewMode === 'working') {
     if (!timeline.latestCommit) {
       const git = await loadCodexWorkspaceReview(root, '', { mode: 'working' }).catch(() => null);
-      if (git) timeline.latestCommit = git.latestCommit;
+      if (git) Object.assign(timeline, { latestCommit: git.latestCommit, isGitRepo: git.isGitRepo });
     }
     return timeline;
   }
@@ -67,7 +76,7 @@ async function update(title, evaluate, targetId) {
   const key = threadId || 'project:' + project;
   if (!states.has(key)) {
     if (states.size >= 8) states.delete(states.keys().next().value);
-    states.set(key, { refreshAt: 0, lookup: {}, tracker: {}, timeline: { turns: [] }, reviewMode: 'working', auditHistory: [], muted: false });
+    states.set(key, { ignoredByTurn: new Map(), baseline: null, baselineTimeline: null, refreshAt: 0, lookup: {}, tracker: {}, timeline: { turns: [] }, reviewMode: 'working', auditHistory: [], muted: false });
   }
   const state = states.get(key);
   if (!state.muted && Date.now() >= state.refreshAt) {
@@ -77,6 +86,9 @@ async function update(title, evaluate, targetId) {
     try { next = await refresh(state, threadId, candidates); }
     catch { next = { turns: [], emptyMessage: '无法读取当前目录的改动，请检查目录权限和 Git 安装。' }; }
     if (next.workspaceRoot !== state.timeline?.workspaceRoot) {
+      state.ignoredByTurn.clear();
+      state.baseline = state.baselineTimeline = null;
+      state.reviewMode = 'working';
       cancelCodexAudit(state);
       state.selected = null;
       state.workspace = null;
@@ -87,10 +99,14 @@ async function update(title, evaluate, targetId) {
   const { workspaceRoot: root, emptyMessage, duplicateProjects, latestCommit } = state.timeline;
   if (!state.muted) await refreshAuditStaleness(root, state.workspace);
   const options = { codex: true, project: threadId ? '' : project, threadId, context: state.timeline.context,
+    isGitRepo: state.timeline.isGitRepo !== false, hasBaseline: Boolean(state.baseline && state.baseline.root === root),
+    baselineMeta: state.baselineTimeline?.baselineMeta || (state.baseline && { capturedAt: state.baseline.capturedAt }),
     emptyMessage, workspaceRoot: root, canAudit: Boolean(root), duplicateProjects, registerCommand: !root ? registerCommand : undefined,
     muted: state.muted, reviewMode: state.reviewMode, latestCommit, workspace: auditView(state.workspace),
     auditHistory: state.auditHistory.map(auditView), ...updater.snapshot() };
-  const review = state.muted ? null : buildOverviewPayload(state.timeline, state.selected);
+  const review = state.muted ? null : buildOverviewPayload(state.timeline, state.selected, {
+    turnIgnoresByTurn: Object.fromEntries(state.ignoredByTurn), projectIgnores: loadProjectIgnores(root),
+  });
   const result = await syncOverview(evaluate, cdpCache, targetId, title, review, options,
     { codex: true, threadId, project: threadId ? '' : project });
   if (!result?.rendered) return;
@@ -102,7 +118,41 @@ async function update(title, evaluate, targetId) {
     state.disambiguatedRoot = result.selectedProjectRoot;
     state.refreshAt = 0;
   }
-  if (['working', 'recent-commit'].includes(result.reviewMode)) {
+  if (root && options.isGitRepo && ['capture', 'clear'].includes(result.baselineAction)) {
+    try {
+      state.baseline = result.baselineAction === 'capture' ? captureWorkspaceBaseline(root) : null;
+      state.baselineTimeline = null;
+      state.reviewMode = state.baseline ? 'since-baseline' : 'working';
+      state.selected = null;
+      state.refreshAt = 0;
+    } catch (error) {
+      console.warn('无法更新对比基线', error.message);
+    }
+  }
+  if (review && result.ignoreAction?.turnKey === review.turnKey) {
+    try {
+      const { turnKey, scope, op, entry, fingerprint, projectFingerprints = [] } = result.ignoreAction;
+      if (scope === 'turn') {
+        const key = entry?.fingerprint || fingerprint;
+        const items = (state.ignoredByTurn.get(turnKey) || []).filter(item => item.fingerprint !== key);
+        if (op === 'ignore' && entry) items.push(entry);
+        if (items.length) state.ignoredByTurn.set(turnKey, items);
+        else state.ignoredByTurn.delete(turnKey);
+      } else if (scope === 'project' && root) {
+        if (op === 'ignore') addProjectIgnore(root, entry);
+        if (op === 'restore') removeProjectIgnore(root, fingerprint);
+      } else if (scope === 'all' && op === 'restore-all') {
+        state.ignoredByTurn.delete(turnKey);
+        for (const item of review.ignoredFindings) {
+          if (root && item.ignoreScope === 'project' && projectFingerprints.includes(item.fingerprint)) removeProjectIgnore(root, item.fingerprint);
+        }
+      }
+    } catch (error) {
+      console.warn('无法更新忽略项', error.message);
+    }
+  }
+  if (['working', 'recent-commit', 'since-baseline'].includes(result.reviewMode) &&
+      (result.reviewMode !== 'since-baseline' || state.baseline)) {
     state.reviewMode = result.reviewMode;
     state.selected = null;
     state.refreshAt = 0;

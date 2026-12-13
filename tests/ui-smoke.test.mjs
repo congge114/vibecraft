@@ -63,8 +63,8 @@ test('Overview builds a bounded, structured payload for the selected edited turn
   assert.equal(payload.statusLabel, '有可优化点');
   assert.equal(payload.userPrompt, '更新校验');
   assert.equal(payload.summary, '更新校验规则');
-  const { file, lines, ...structuredFinding } = finding;
-  assert.deepEqual(payload.findings, [{ ...structuredFinding, location: `${file}:${lines}` }]);
+  assert.deepEqual(payload.findings, [{ ...finding, id: undefined, ruleId: undefined, fingerprint: undefined,
+    location: `${finding.file}:${finding.lines}` }]);
   assert.equal(payload.fileCount, 32);
   assert.equal(payload.files.length, 30);
   assert.equal(payload.files[0].note, '使用新规则');
@@ -213,6 +213,7 @@ test('Turn Lens MCP App serves the right-pane UI and refreshes the requested con
 
     assert.ok(results[0].capabilities.resources);
     assert.equal(results[1].tools[0]._meta.ui.resourceUri, uri);
+    assert.deepEqual(results[1].tools.find(tool => tool.name === 'update_finding_ignore')._meta.ui.visibility, ['app']);
     assert.equal(results[1].tools[0]._meta['com.google.antigravity/ui'].entrypoints[0].type, 'aux_pane');
     const [panel] = results[2].contents;
     assert.equal(panel.mimeType, 'text/html;profile=mcp-app');
@@ -329,6 +330,31 @@ test('Codex thread entrypoint reviews a local Git workspace and detects later ed
     assert.ok(recent._meta.timeline.latestCommit?.shortSha);
     assert.equal(cancelled.isError, true);
     assert.ok(Array.isArray(projects._meta.projects));
+    for (const name of ['manage_workspace_baseline', 'update_finding_ignore']) {
+      assert.deepEqual(catalog.tools.find(tool => tool.name === name)._meta.ui.visibility, ['app']);
+    }
+    assert.match(html, /window.vibecraftFindingGroups =/);
+    assert.doesNotMatch(html, /src="\/finding-groups.js"/);
+    for (const id of ['codex-baseline-capture', 'codex-baseline-view', 'codex-baseline-clear', 'ignored-wrap', 'recheck-wrap']) {
+      assert.ok(html.includes('id="' + id + '"'));
+    }
+    const call = (name, args = {}) => ['tools/call', { name, arguments: { workspaceRoot: cwd, ...args } }];
+    const entryData = { ruleId: 'sample', fingerprint: 'a'.repeat(64), file: 'new.js' };
+    const action = { scope: 'turn', turnKey: turn.turnKey };
+    const [captured, diff, cleared, before, ignored, restored] = invoke([
+      call('manage_workspace_baseline', { action: 'capture' }),
+      call('refresh_workspace_review', { mode: 'since-baseline' }),
+      call('manage_workspace_baseline', { action: 'clear' }),
+      call('refresh_workspace_review'),
+      call('update_finding_ignore', { ...action, op: 'ignore', entry: entryData }),
+      call('update_finding_ignore', { ...action, op: 'restore', fingerprint: entryData.fingerprint }),
+    ]);
+    assert.equal(captured._meta.hasBaseline, true);
+    assert.equal(diff._meta.reviewMode, 'since-baseline');
+    assert.ok(diff._meta.baselineMeta);
+    assert.equal(cleared._meta.hasBaseline, false);
+    assert.notEqual(ignored._meta.timeline.etag, before._meta.timeline.etag);
+    assert.equal(restored._meta.timeline.etag, before._meta.timeline.etag);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
@@ -384,6 +410,24 @@ test('Turn Lens standalone server serves UI assets, settings, timeline, and BYOK
       body: JSON.stringify({ conversationId: convId, turnKey: 'turn-999' }),
     });
     assert.equal(badTurnReview.status, 404);
+    recordHookEdit({ env, conversationId: convId, cwd: dir,
+      toolCall: { name: 'edit_file', args: { Path: join(dir, 'sample.js'), Target: 'old()', Replacement: 'updated()' } } });
+    const load = async etag => (await fetch(base + '/api/timeline?' + new URLSearchParams({ conversationId: convId, etag }))).json();
+    const before = await load('');
+    const turnKey = before.turns[0].turnKey;
+    const post = data => fetch(base + '/api/ignores/update', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversationId: convId, turnKey, scope: 'turn', ...data }),
+    });
+    assert.equal((await post({ op: 'invalid' })).status, 400);
+    const entry = { ruleId: 'sample', fingerprint: 'b'.repeat(64), file: 'sample.js' };
+    assert.equal((await post({ op: 'ignore', entry })).status, 200);
+    const changed = await load(before.etag);
+    assert.notEqual(changed.etag, before.etag);
+    assert.ok(changed.turns[0].ignoreState);
+    assert.equal((await load(changed.etag)).unchanged, true);
+    assert.equal((await post({ op: 'restore', fingerprint: entry.fingerprint })).status, 200);
+    assert.notEqual((await load(changed.etag)).etag, changed.etag);
   } finally {
     await new Promise((r) => server.close(r));
     rmSync(dir, { recursive: true, force: true });
@@ -407,6 +451,57 @@ test('Codex project detection and mounting follow the visible thread, even if th
     // Stop at the conversation guard, before writing to the DOM.
     assert.equal(render(document, { pathname: '/c/other' }).overview, index !== -1);
   }
+});
+
+test('overview groups findings, discloses ignores and rechecks, and only accepts trusted actions', () => {
+  const findings = ['a', 'b', 'c'].map((key, id) => ({
+    id, ruleId: 'duplicate', fingerprint: key.repeat(64), file: key + '.js', lines: '1-3',
+    title: '提取函数', axis: 'duplication', severity: 'medium', refactorPrompt: '提取' + key,
+  }));
+  const recheck = {
+    counts: { stillPresent: 1, notDetected: 1, unverified: 1 },
+    items: ['仍存在', '本次未检出', '无法确认'].map((label, i) => ({ label, reason: '证据' + i })),
+  };
+  const review = buildOverviewPayload({ workspaceRoot: '/sample', turns: [{
+    turnKey: 'workspace', files: [{ path: 'a.js' }], fallbackReview: { findings }, recheck,
+  }] }, '', { projectIgnores: [findings[2]] });
+  assert.equal(review.ignoreSummary.ignoredCount, 1);
+  const expression = buildOverviewExpression('test', review, {});
+  const createElement = () => ({
+    dataset: {}, style: { setProperty() {} }, children: [], setAttribute() {},
+    append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = items; },
+  });
+  const source = expression.slice(0, expression.lastIndexOf('return renderOverviewCard('));
+  const { updateSummarySlot, consumePendingActions } = new Function('document', 'Option',
+    'return ' + source + 'return { updateSummarySlot, consumePendingActions }; })()')({ createElement }, class {});
+  const card = createElement();
+  const body = createElement();
+  const header = { children: [createElement(), createElement(), createElement()], nextElementSibling: body };
+  const render = hasBaseline => updateSummarySlot(card, { querySelector: () => header }, 'test', review,
+    { codex: true, canAudit: true, hasBaseline }, false);
+  const flatten = node => [node, ...node.children.flatMap(flatten)];
+  const click = text => {
+    const button = flatten(body).find(node => node.textContent === text);
+    assert.ok(button, text);
+    button.onclick({ isTrusted: false });
+    assert.deepEqual(consumePendingActions(card, true), {});
+    button.onclick({ isTrusted: true });
+    return consumePendingActions(card, true);
+  };
+  render(false);
+  const labels = flatten(body).map(node => node.textContent).join(' ');
+  for (const label of ['×2 处', '复制本类全部指令', '已忽略 1 条（不计为已解决', '仍存在 1 · 本次未检出 1 · 无法确认 1', '证据2']) {
+    assert.ok(labels.includes(label), label);
+  }
+  assert.equal(click('本次忽略').ignoreAction.scope, 'turn');
+  assert.equal(click('项目忽略').ignoreAction.scope, 'project');
+  assert.equal(click('恢复').ignoreAction.fingerprint, findings[2].fingerprint);
+  assert.deepEqual(click('全部恢复').ignoreAction.projectFingerprints, [findings[2].fingerprint]);
+  assert.equal(click('记录基线').baselineAction, 'capture');
+  render(true);
+  assert.equal(click('自基线以来').reviewMode, 'since-baseline');
+  assert.equal(click('清除基线').baselineAction, 'clear');
 });
 
 test('overview preserves fallback coverage and serializes both Markdown helpers', () => {

@@ -45,6 +45,9 @@
           <button class="btn-secondary">加载</button>
         </form>
         <button id="codex-working" type="button" class="link-action">未提交改动</button>
+        <button id="codex-baseline-capture" type="button" class="link-action" hidden>记录基线</button>
+        <button id="codex-baseline-view" type="button" class="link-action" hidden>自基线以来</button>
+        <button id="codex-baseline-clear" type="button" class="link-action" hidden>清除基线</button>
         <button id="codex-recent" type="button" class="link-action">最近提交</button>
       </div>
       <div id="newer-turns-banner" hidden>
@@ -147,6 +150,8 @@
             <button type="button" class="link-action" id="copy-prompts" hidden>复制全部指令</button>
             <span id="findings-count" class="count-tag">0</span>
           </div>
+          <details id="recheck-wrap" class="finding-drawer" hidden></details>
+          <details id="ignored-wrap" class="finding-drawer" hidden></details>
           <div id="findings-empty" class="quiet-ok" hidden>
             未检测到明显的重复堆积或过度封装问题，这一轮结构比较干净。
           </div>
@@ -261,6 +266,7 @@
   </dialog>
 
   <script src="/safe-markdown.js"></script>
+  <script src="/finding-groups.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

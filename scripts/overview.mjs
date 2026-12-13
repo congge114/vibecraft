@@ -1,3 +1,4 @@
+import { applyIgnores, loadProjectIgnores, getTurnIgnores, updateTurnIgnore, addProjectIgnore, removeProjectIgnore } from '../lib/ignore-store.mjs';
 import { realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -126,13 +127,19 @@ export function toPlainSummary(text, maxLen = 320) {
   return maxLen > 0 ? plain.slice(0, maxLen - 1).trimEnd() + '…' : '';
 }
 
-export function buildOverviewPayload(timeline, selectedTurnKey = '') {
+export function buildOverviewPayload(timeline, selectedTurnKey = '', ignoreContext = null) {
   const edited = (timeline?.turns || []).filter(item => item.files?.length);
   const latest = edited.find(item => item.turnKey === timeline.latestEditedTurnKey)
     || edited.reduce((latest, item) => !latest || item.turnIndex > latest.turnIndex ? item : latest, null);
   const turn = edited.find(item => item.turnKey === selectedTurnKey) || latest;
   if (!turn) return null;
   const review = turn.review || turn.fallbackReview || buildLocalFallbackReview(turn);
+  const turnIgnores = ignoreContext?.turnIgnoresByTurn?.[turn.turnKey] || ignoreContext?.turnIgnores || [];
+  const projectIgnores = ignoreContext?.projectIgnores || [];
+  const { activeFindings, ignoredFindings, ...ignoreSummary } = applyIgnores(review.findings || [], { turnIgnores, projectIgnores });
+  const describe = ({ id, ruleId, fingerprint, file, lines, title, severity, axis, location }) => ({
+    id, ruleId, fingerprint, file, lines, title, severity, axis, location: location || [file, lines].filter(Boolean).join(':'),
+  });
   const verdict = review.craftVerdict || turn.staticAnalysis || {};
   const status = verdict.status || 'watch';
   const isAI = Boolean(turn.review);
@@ -146,7 +153,7 @@ export function buildOverviewPayload(timeline, selectedTurnKey = '') {
     source: isAI ? 'ai' : 'static',
     sourceLabel: isAI ? 'AI 深度解读' : '静态体检',
     status,
-    statusLabel: { na: '无适用代码', incomplete: '未能完成体检', good: '结构健康', watch: '有可优化点', refactor: '建议重构' }[status] || '有可优化点',
+    statusLabel: ignoredFindings.length && status === 'good' ? '含已忽略项' : { na: '无适用代码', incomplete: '未能完成体检', good: '结构健康', watch: '有可优化点', refactor: '建议重构' }[status] || '有可优化点',
     cohesionScore: score(verdict.cohesionScore),
     restraintScore: score(verdict.restraintScore),
     headline: review.headline || '本轮代码改动',
@@ -176,11 +183,12 @@ export function buildOverviewPayload(timeline, selectedTurnKey = '') {
     fileCount: turn.files.length,
     coverage: turn.coverage || turn.staticAnalysis?.coverage,
     totalFindings: (!isAI && turn.staticAnalysis?.totalFindings) || review.totalFindings || review.findings?.length || 0,
-    findings: (review.findings || []).map(item => ({
-      title: item.title,
-      severity: item.severity,
-      axis: item.axis,
-      location: item.location || [item.file, item.lines].filter(Boolean).join(':'),
+    canProjectIgnore: Boolean(timeline?.workspaceRoot),
+    recheck: turn.recheck || null,
+    ignoreSummary,
+    ignoredFindings: ignoredFindings.map(item => ({ ...describe(item), ignoreScope: item.ignoreScope })),
+    findings: activeFindings.map(item => ({
+      ...describe(item),
       explanation: item.explanation,
       suggestion: item.suggestion,
       refactorPrompt: item.refactorPrompt,
@@ -190,7 +198,10 @@ export function buildOverviewPayload(timeline, selectedTurnKey = '') {
 
 function loadOverviewReview(conversationId) {
   const timeline = loadConversationTimeline({ conversationId, onlyLatest: false });
-  return buildOverviewPayload(timeline, selectedTurns.get(conversationId));
+  return buildOverviewPayload(timeline, selectedTurns.get(conversationId), {
+    turnIgnoresByTurn: getTurnIgnores({ conversationId }),
+    projectIgnores: loadProjectIgnores(timeline.workspaceRoot),
+  });
 }
 
 async function updateRenderer(endpoint, conversationId, review, interactive) {
@@ -279,6 +290,26 @@ async function applyRefreshResults(results, signal) {
   for (const { value } of results) {
     if (!value) continue;
     const id = value.conversationId;
+    if (value.ignoreAction) {
+      try {
+        const { op, scope, turnKey, entry, fingerprint, projectFingerprints = [] } = value.ignoreAction;
+        const timeline = loadConversationTimeline({ conversationId: id, onlyLatest: false });
+        const root = timeline.workspaceRoot;
+        const review = buildOverviewPayload(timeline, turnKey, { projectIgnores: loadProjectIgnores(root) });
+        if (review?.turnKey === turnKey) {
+          if (scope === 'turn' || (scope === 'all' && op === 'restore-all')) {
+            updateTurnIgnore({ conversationId: id, turnKey, op, entry, fingerprint });
+          }
+          if (root && scope === 'project' && op === 'ignore') addProjectIgnore(root, entry);
+          if (root && scope === 'project' && op === 'restore') removeProjectIgnore(root, fingerprint);
+          if (root && scope === 'all' && op === 'restore-all') {
+            for (const item of review.ignoredFindings) {
+              if (projectFingerprints.includes(item.fingerprint)) removeProjectIgnore(root, item.fingerprint);
+            }
+          }
+        }
+      } catch (error) { console.warn('无法更新忽略项', error.message); }
+    }
     if (value.toggleMute) setSessionMuted({ conversationId: id, muted: !getSessionMuted({ conversationId: id }) });
     if (value.selectedTurnKey) {
       if (loadOverviewReview(id)?.latestTurnKey === value.selectedTurnKey) selectedTurns.delete(id);
