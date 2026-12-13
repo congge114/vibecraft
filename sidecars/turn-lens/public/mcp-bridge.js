@@ -6,6 +6,8 @@
   let conversationId = '';
   let workspaceRoot = '';
   let initialTimeline;
+  let reviewMode = 'working';
+  let projectSwitchSeq = 0;
   let stopped = false;
   const codex = window.turnLensHost === 'codex';
   const openPrompt = codex ? '用 VibeCraft 查看当前项目的 Git 改动' : '在右栏打开 VibeCraft 改动解释';
@@ -32,7 +34,7 @@
       post({ id: data.id, result: {} });
     } else if (data.method === 'ui/notifications/tool-result') {
       const timeline = data.params?._meta?.timeline;
-      if (timeline?.conversationId) acceptTimeline(timeline);
+      if (timeline?.conversationId) acceptTimeline(timeline, data.params._meta);
     } else if (pending.has(data.id)) {
       if (origin && origin !== 'null') hostOrigin = origin;
       const { resolve, reject, timer } = pending.get(data.id);
@@ -44,7 +46,7 @@
   });
 
   const ready = request('ui/initialize', {
-    appInfo: { name: 'VibeCraft Turn Lens', version: '0.3.4' },
+    appInfo: { name: 'VibeCraft Turn Lens', version: '0.4.0' },
     appCapabilities: {},
     protocolVersion: '2026-01-26',
   }).then(({ hostCapabilities: capabilities, hostContext }) => {
@@ -57,13 +59,16 @@
       void request('tools/call', { name: 'refresh_workspace_review', arguments: {} })
         .then(result => {
           const timeline = result?._meta?.timeline;
-          if (!conversationId && timeline?.conversationId) acceptTimeline(timeline);
+          if (!projectSwitchSeq && !conversationId && timeline?.conversationId) acceptTimeline(timeline, result._meta);
         }).catch(() => {}); // Manual project selection stays available.
     }
   });
   void ready.catch(() => {});
 
-  function acceptTimeline(timeline) {
+  function acceptTimeline(timeline, meta) {
+    projectSwitchSeq++;
+    reviewMode = meta.reviewMode || timeline.reviewMode || 'working';
+    timeline.auditHistory = meta.auditHistory || [];
     conversationId = timeline.conversationId;
     workspaceRoot = timeline.workspaceRoot || '';
     initialTimeline = timeline;
@@ -73,10 +78,31 @@
   window.turnLensMcp = {
     get conversationId() { return conversationId; },
     codex,
+    get workspaceRoot() { return workspaceRoot; },
+    get reviewMode() { return reviewMode; },
+    setReviewMode(mode) { return this.loadWorkspace(workspaceRoot, mode); },
+    async listProjects() {
+      await ready;
+      const result = await request('tools/call', { name: 'list_registered_projects', arguments: {} });
+      const paths = Array.isArray(result._meta?.projects) ? result._meta.projects : [];
+      return result._meta?.hostWorkspace && !paths.includes(result._meta.hostWorkspace)
+        ? [result._meta.hostWorkspace, ...paths] : paths;
+    },
+    async cancelAudit(id) {
+      const result = await request('tools/call', { name: 'cancel_workspace_audit', arguments: { id } });
+      if (result.isError) throw new Error(result.content?.[0]?.text || '取消失败');
+      return result._meta.audit;
+    },
+    async getAudit(id) {
+      const result = await request('tools/call', { name: 'get_workspace_audit', arguments: { id } });
+      return result._meta?.audit;
+    },
     async timeline(etag) {
       await ready;
       if (initialTimeline && (!etag || initialTimeline.etag !== etag)) {
-        return initialTimeline;
+        const timeline = initialTimeline;
+        initialTimeline = undefined;
+        return timeline;
       }
       if (initialTimeline && etag && initialTimeline.etag === etag) {
         initialTimeline = undefined;
@@ -84,12 +110,12 @@
       if (stopped || !conversationId || !hostCapabilities.serverTools) return { unchanged: true };
       const result = await request('tools/call', {
         name: codex ? 'refresh_workspace_review' : 'refresh_turn_review',
-        arguments: { ...(codex ? { workspaceRoot } : { conversationId }), ...(etag ? { etag } : {}) },
+        arguments: { ...(codex ? { workspaceRoot, mode: reviewMode } : { conversationId }), ...(etag ? { etag } : {}) },
       });
       if (result.isError || !result._meta?.timeline) {
         throw new Error(result.content?.[0]?.text || '无法刷新改动解释。');
       }
-      return result._meta.timeline;
+      return { ...result._meta.timeline, auditHistory: result._meta.auditHistory };
     },
     async requestCurrentConversation() {
       await ready;
@@ -99,7 +125,8 @@
         content: [{ type: 'text', text: openPrompt }],
       });
     },
-    async auditWorkspace(mode, text) {
+    async auditWorkspace(mode, text, { onJob, signal } = {}) {
+      const root = workspaceRoot;
       await ready;
       if (!workspaceRoot || !hostCapabilities.serverTools) throw new Error('请先加载项目，并确认 Codex 已启用 VibeCraft 工具。');
       async function audit(name, args) {
@@ -107,25 +134,36 @@
         if (result.isError || !result._meta?.audit) throw new Error(result.content?.[0]?.text || '无法取得审查结果。');
         return result._meta.audit;
       }
-      let job = await audit('start_workspace_audit', { workspaceRoot, mode, text });
-      while (job.busy && !stopped) {
-        await new Promise(resolve => setTimeout(resolve, 2500));
-        if (stopped) return '';
-        job = await audit('get_workspace_audit', { id: job.id });
+      signal?.throwIfAborted();
+      let job = await audit('start_workspace_audit', { workspaceRoot: root, mode, text });
+      const cancel = () => { void this.cancelAudit(job.id).catch(() => {}); };
+      if (signal?.aborted) cancel();
+      signal?.addEventListener('abort', cancel, { once: true });
+      try {
+        onJob?.(job);
+        while (job.busy && !stopped && workspaceRoot === root) {
+          await new Promise(resolve => setTimeout(resolve, 1000));
+          if (stopped || workspaceRoot !== root) break;
+          job = await audit('get_workspace_audit', { id: job.id });
+          if (workspaceRoot === root) onJob?.(job);
+        }
+        return job;
+      } finally {
+        signal?.removeEventListener('abort', cancel);
       }
-      if (job.status === 'error') throw new Error(job.error || '审查失败');
-      return job.report || '';
     },
-    async loadWorkspace(path) {
+    async loadWorkspace(path, mode = 'working') {
+      const seq = ++projectSwitchSeq;
       await ready;
       const result = await request('tools/call', {
         name: 'refresh_workspace_review',
-        arguments: { workspaceRoot: path },
+        arguments: { workspaceRoot: path, mode },
       });
+      if (seq !== projectSwitchSeq) return;
       if (result.isError || !result._meta?.timeline) {
         throw new Error(result.content?.[0]?.text || '无法读取当前项目。');
       }
-      acceptTimeline(result._meta.timeline);
+      acceptTimeline(result._meta.timeline, result._meta);
     },
   };
 })();

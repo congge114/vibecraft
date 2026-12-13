@@ -7,8 +7,10 @@ import { fileURLToPath } from 'node:url';
 import { buildLocalFallbackReview } from '../lib/ai-reviewer.mjs';
 import { isValidConversationId } from '../lib/paths.mjs';
 import { loadConversationTimeline } from '../lib/review-store.mjs';
+import { computeWorkspaceFingerprint, evaluateStaleStatus } from '../lib/workspace-review-task.mjs';
 import { reviewWorkspace } from './overview-review.mjs';
-import { buildOverviewExpression } from './overview-card.js';
+import { getSessionMuted, setSessionMuted } from '../lib/review-presenter.mjs';
+import { buildOverviewExpression, syncOverview } from './overview-card.js';
 import { createOverviewUpdater } from './overview-updates.mjs';
 
 function defaultPortFile() {
@@ -37,22 +39,76 @@ function setBounded(map, key, value) {
   map.set(key, value);
 }
 
-async function handleReview(id, request, signal) {
-  if (workspaceReviews.get(id)?.busy) return;
-  const state = { status: 'running', busy: true, mode: request.mode, text: request.text || '',
-    startedAt: Date.now(), report: '', error: '', message: '' };
-  setBounded(workspaceReviews, id, state);
+const cdpCache = new Map();
+
+export async function startAuditFingerprint(root, state) {
+  state.staleStatus = 'unknown';
   try {
-    const timeline = loadConversationTimeline({ conversationId: id, onlyLatest: true });
-    state.report = await reviewWorkspace(timeline.workspaceRoot, request, undefined, { signal });
-    state.status = 'done';
-    state.message = state.report;
+    state.startFingerprint = await computeWorkspaceFingerprint(root, state);
+  } catch {
+    state.startFingerprint = null;
+  }
+}
+
+export async function refreshAuditStaleness(root, state) {
+  if (state?.status !== 'done' || Date.now() - (state.checkedAt || 0) < 5000) return;
+  state.checkedAt = Date.now();
+  try {
+    const current = await computeWorkspaceFingerprint(root, state);
+    state.staleStatus = evaluateStaleStatus(state.startFingerprint, current);
+  } catch {
+    state.staleStatus = 'unknown';
+  }
+}
+
+export function auditView(state) {
+  if (!state) return null;
+  const { startFingerprint, checkedAt, controller, expiresAt, root, ...view } = state;
+  return view;
+}
+
+function cancelReview(id) {
+  const entry = workspaceReviews.get(id);
+  if (!entry?.workspace?.busy) return;
+  entry.seq++;
+  entry.controller.abort();
+  Object.assign(entry.workspace, { busy: false, status: 'cancelled', message: '审查已取消', finishedAt: Date.now() });
+}
+
+async function handleReview(id, request, signal) {
+  const entry = workspaceReviews.get(id) || { seq: 0, history: [] };
+  if (entry.workspace?.busy) return;
+  const seq = ++entry.seq;
+  const controller = entry.controller = new AbortController();
+  const state = entry.workspace = { status: 'running', busy: true, mode: request.mode, text: request.text || '',
+    startedAt: Date.now(), report: '', error: '', message: '', stage: '检查工作区' };
+  setBounded(workspaceReviews, id, entry);
+  try {
+    const { workspaceRoot } = loadConversationTimeline({ conversationId: id, onlyLatest: true });
+    state.root = workspaceRoot;
+    await startAuditFingerprint(workspaceRoot, state);
+    if (seq !== entry.seq) return;
+    state.stage = '调用 AGY';
+    const report = await reviewWorkspace(workspaceRoot, request, undefined, {
+      signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
+      onStage: stage => { if (seq === entry.seq) state.stage = stage; },
+    });
+    if (seq !== entry.seq) return;
+    Object.assign(state, { status: 'done', report, message: report, finishedAt: Date.now(), busy: false });
+    entry.history = [state, ...entry.history].slice(0, 3);
+    state.checkedAt = 0;
+    await refreshAuditStaleness(workspaceRoot, state);
   } catch (error) {
-    state.status = 'error';
-    state.error = error.message;
-    state.message = state.error;
-  } finally {
-    state.busy = false;
+    if (seq === entry.seq) {
+      const cancelled = error.code === 'ABORT_ERR' || error.name === 'AbortError' || controller.signal.aborted;
+      Object.assign(state, {
+        status: cancelled ? 'cancelled' : 'error',
+        error: cancelled ? '' : error.message,
+        message: cancelled ? '审查已取消' : error.message,
+        finishedAt: Date.now(),
+        busy: false,
+      });
+    }
   }
 }
 
@@ -72,15 +128,19 @@ export function toPlainSummary(text, maxLen = 320) {
 
 export function buildOverviewPayload(timeline, selectedTurnKey = '') {
   const edited = (timeline?.turns || []).filter(item => item.files?.length);
-  const turn = edited.find(item => item.turnKey === selectedTurnKey)
-    || edited.find(item => item.turnKey === timeline.latestEditedTurnKey)
+  const latest = edited.find(item => item.turnKey === timeline.latestEditedTurnKey)
     || edited.reduce((latest, item) => !latest || item.turnIndex > latest.turnIndex ? item : latest, null);
+  const turn = edited.find(item => item.turnKey === selectedTurnKey) || latest;
   if (!turn) return null;
   const review = turn.review || turn.fallbackReview || buildLocalFallbackReview(turn);
   const verdict = review.craftVerdict || turn.staticAnalysis || {};
   const status = verdict.status || 'watch';
   const isAI = Boolean(turn.review);
+  const selectedIdx = edited.indexOf(turn);
+  const newerTurnsCount = turn.turnKey === latest.turnKey || selectedIdx < 0 ? 0 : edited.length - 1 - selectedIdx;
   return {
+    latestTurnKey: latest.turnKey,
+    newerTurnsCount,
     turnKey: turn.turnKey,
     turnIndex: turn.turnIndex,
     source: isAI ? 'ai' : 'static',
@@ -133,12 +193,17 @@ function loadOverviewReview(conversationId) {
   return buildOverviewPayload(timeline, selectedTurns.get(conversationId));
 }
 
-function updateRenderer(endpoint, conversationId, review, interactive) {
-  const update = interactive ? {
-    ...updater.snapshot(),
-    workspace: workspaceReviews.get(conversationId) || null,
-  } : null;
-  return evaluateOverview(endpoint, buildOverviewExpression(conversationId, review, update));
+async function updateRenderer(endpoint, conversationId, review, interactive) {
+  if (!interactive) return evaluateOverview(endpoint, buildOverviewExpression(conversationId, review, null));
+  const entry = workspaceReviews.get(conversationId);
+  const workspace = entry?.workspace;
+  await refreshAuditStaleness(workspace?.root, workspace);
+  const update = {
+    ...updater.snapshot(), muted: getSessionMuted({ conversationId }),
+    workspace: auditView(workspace), auditHistory: entry?.history.map(auditView) || [],
+  };
+  return syncOverview(expression => evaluateOverview(endpoint, expression), cdpCache, endpoint.href,
+    conversationId, review, update);
 }
 
 export function evaluateOverview(endpoint, expression) {
@@ -208,14 +273,24 @@ async function refresh(remove = false) {
   return Promise.allSettled(active);
 }
 
-function applyRefreshResults(results, signal) {
+async function applyRefreshResults(results, signal) {
   const action = results.find(result => result.value?.action)?.value.action;
   if (action) void updater.handle(action);
   for (const { value } of results) {
     if (!value) continue;
-    if (value.selectedTurnKey) setBounded(selectedTurns, value.conversationId, value.selectedTurnKey);
-    if (value.clearWorkspaceReview && !workspaceReviews.get(value.conversationId)?.busy) {
-      workspaceReviews.delete(value.conversationId);
+    const id = value.conversationId;
+    if (value.toggleMute) setSessionMuted({ conversationId: id, muted: !getSessionMuted({ conversationId: id }) });
+    if (value.selectedTurnKey) {
+      if (loadOverviewReview(id)?.latestTurnKey === value.selectedTurnKey) selectedTurns.delete(id);
+      else setBounded(selectedTurns, id, value.selectedTurnKey);
+    }
+    if (value.cancelReview) cancelReview(id);
+    const entry = workspaceReviews.get(id);
+    if (entry && !entry.workspace?.busy) {
+      if (value.clearWorkspaceReview) entry.workspace = null;
+      else if (entry.history[value.selectHistoryIndex]) {
+        entry.workspace = { ...entry.history[value.selectHistoryIndex], status: 'done', busy: false, error: '', checkedAt: 0 };
+      }
     }
     if (value.reviewRequest) void handleReview(value.conversationId, value.reviewRequest, signal);
   }
@@ -241,7 +316,7 @@ async function runWatchLoop() {
   let lastError = '';
   while (!stop.signal.aborted) {
     try {
-      applyRefreshResults(await refresh(), stop.signal);
+      await applyRefreshResults(await refresh(), stop.signal);
       lastError = '';
     } catch (error) {
       if (error.message !== lastError) console.error(error.message);

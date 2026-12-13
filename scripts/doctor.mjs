@@ -1,7 +1,8 @@
+import { resolveCodexHome, readCodexProjects } from '../lib/codex-projects.mjs';
 import { spawnSync } from 'node:child_process';
-import { accessSync, constants, lstatSync, readFileSync, statSync } from 'node:fs';
+import { accessSync, constants, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, delimiter, isAbsolute, join } from 'node:path';
+import { basename, delimiter, join } from 'node:path';
 
 const home = homedir();
 const windows = process.platform === 'win32';
@@ -9,7 +10,7 @@ const mac = process.platform === 'darwin';
 const support = join(home, 'Library', 'Application Support');
 const config = windows ? process.env.APPDATA || join(home, 'AppData', 'Roaming')
   : mac ? support : process.env.XDG_CONFIG_HOME || join(home, '.config');
-const daily = join(windows ? process.env.LOCALAPPDATA || join(home, 'AppData', 'Local') : support, 'VibeCraft');
+const daily = resolveCodexHome();
 const checks = [];
 function check(name, ok, detail) {
   checks.push({ name, ok, detail });
@@ -43,19 +44,15 @@ const bins = [join(home, '.local', 'bin'), ...(process.env.PATH || '').split(del
 const cli = bins.map(dir => join(dir, windows ? 'codex.exe' : 'codex')).find(executable);
 check('Codex CLI', Boolean(cli), cli || '未找到 codex 可执行文件');
 
-const projects = join(daily, 'projects.json');
-try {
-  const info = lstatSync(projects);
-  if (!info.isFile() || info.size > 1024 * 1024) throw new Error();
-  const paths = JSON.parse(readFileSync(projects, 'utf8').replace(/^\uFEFF/, ''));
-  if (!Array.isArray(paths) || !paths.every(path => typeof path === 'string' && isAbsolute(path))) throw new Error();
+const { exists: registered, paths, error: projectError } = readCodexProjects(daily);
+if (projectError) check('projects.json', false, '无法读取有效的项目路径列表');
+else if (!registered) check('projects.json', false, '未找到项目列表，请运行 npm run codex:project -- add <项目路径>');
+else {
   const missing = paths.filter(path => !exists(path, true));
   const names = new Set(paths.map(path => basename(path)));
   const duplicates = paths.length - names.size;
   check('projects.json', !missing.length && !duplicates,
-    `已登记 ${paths.length} 个项目，路径缺失 ${missing.length} 个，目录重名 ${duplicates} 个`);
-} catch (error) {
-  check('projects.json', false, error.code === 'ENOENT' ? '未找到项目列表，可用本地会话识别项目' : '无法读取有效的项目路径列表');
+    `已登记 ${paths.length} 个项目，路径缺失 ${missing.length} 个，目录重名 ${duplicates} 个` + (duplicates ? '，请运行 npm run codex:project -- list' : ''));
 }
 const runtime = join(daily, 'runtime', 'scripts', 'codex-daily.mjs');
 check('Codex runtime', exists(runtime), runtime);

@@ -986,3 +986,24 @@ summary:focus-visible {
 .audit-report :is(h4, p, ol, ul) { margin: .45em 0; }
 .audit-report :is(ol, ul) { padding-inline-start: 1.6em; }
 .audit-report code { overflow-wrap: anywhere; }
+
+#codex-project-bar, #codex-path-form, #newer-turns-banner, #workspace-audit-stale {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+}
+#codex-path-form { flex-basis: 100%; }
+#codex-project, #codex-path { flex: 1 1 9rem; min-width: 0; }
+#codex-project-bar :disabled { opacity: .6; }
+#workspace-audit-history { max-width: 100%; }
+#workspace-audit-stale, #newer-turns-banner {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, currentColor 7%, transparent);
+}
+#workspace-audit-stale[data-status="stale"] { border-inline-start: 3px solid #d99424; }
+#workspace-audit-stale[data-status="unknown"] span { opacity: .72; }
+#codex-project-bar[hidden], #codex-path-form[hidden], #workspace-audit-stale[hidden],
+#newer-turns-banner[hidden], #workspace-audit [hidden], #view-recent[hidden] { display: none; }

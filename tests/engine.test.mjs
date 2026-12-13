@@ -775,3 +775,64 @@ test('doctor returns readable text and JSON without starting a model', () => {
   }
   assert.match(run(), /VibeCraft 环境诊断（只读）/);
 });
+
+import { realpathSync } from 'node:fs';
+import { addCodexProject, listCodexProjects, removeCodexProject, readCodexProjects } from '../lib/codex-projects.mjs';
+import { evaluateInlineCardInjection, getSessionMuted, setSessionMuted } from '../lib/review-presenter.mjs';
+import { parseStreamStage, reviewWorkspace } from '../scripts/overview-review.mjs';
+import { buildAuditFixPrompt } from '../lib/workspace-review-task.mjs';
+
+test('project registry handles duplicate names, BOM and CLI cwd defaults', t => {
+  const home = makeTempDir();
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const a = join(home, 'a', 'demo');
+  const b = join(home, 'b', 'demo');
+  for (const dir of [a, b]) mkdirSync(dir, { recursive: true });
+  const cli = (...args) => JSON.parse(execFileSync(process.execPath,
+    [join(PLUGIN_ROOT, 'scripts', 'codex-project.mjs'), ...args, '--json'],
+    { cwd: a, env: { ...process.env, VIBECRAFT_CODEX_HOME: home }, encoding: 'utf8' }));
+  assert.equal(cli('add').added, true);
+  assert.equal(addCodexProject(a, home).added, false);
+  assert.deepEqual(addCodexProject(b, home).duplicateNames, ['demo']);
+  assert.deepEqual(cli('list').entries.map(e => e.duplicate), [true, true]);
+  assert.equal(removeCodexProject(b, home).removed, true);
+  assert.equal(listCodexProjects(home).entries[0].duplicate, false);
+  assert.deepEqual(cli('remove').paths, []);
+  writeFileSync(join(home, 'projects.json'), '\uFEFF' + JSON.stringify([a, a]));
+  assert.deepEqual(readCodexProjects(home).paths, [a]);
+});
+
+test('session mute suppresses inline reviews without changing settings', t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const conversationId = '11111111-2222-3333-4444-555555555555';
+  const context = { conversationId, artifactDirectoryPath: join(dir, 'brain', conversationId),
+    env: { ANTIGRAVITY_APP_DATA_DIR: dir, PLUGIN_DATA: join(dir, 'plugin_data', 'vibecraft') } };
+  mkdirSync(context.artifactDirectoryPath, { recursive: true });
+  const settings = Object.freeze({ inlineSummaryCard: true });
+  const turn = { turnKey: 'one', files: [{ path: 'main.js' }], review: { updatedAt: 1, headline: 'OK', findings: [] } };
+  const inject = () => evaluateInlineCardInjection({ ...context, settings, timeline: { turns: [turn] } });
+  assert.equal(getSessionMuted(context), false);
+  setSessionMuted({ ...context, muted: true });
+  assert.equal(getSessionMuted(context), true);
+  assert.equal(inject(), null);
+  setSessionMuted({ ...context, muted: false });
+  assert.equal(inject()?.kind, 'ai');
+  assert.equal(getSessionMuted(context), false);
+  assert.equal(inject(), null);
+});
+
+test('audit prompt serializes independently and stages follow stream events only', async () => {
+  const build = Function('return (' + buildAuditFixPrompt.toString() + ')')();
+  const prompt = build('main.js:42', { mode: 'file', text: 'main.js' });
+  assert.match(prompt, /待核实修复指令.*文件、行号.*最小修复.*接口.*main.js:42/s);
+  assert.equal(parseStreamStage('reading 50%'), '');
+  assert.equal(parseStreamStage('{"status":"SUCCESS"}'), '');
+  assert.equal(parseStreamStage('{"display_name":"lint"}'), '正在执行 lint');
+  const stages = [];
+  const stdout = [{ tool: { name: 'read_file' } }, { step: 'read' }, { tool: 'search' },
+    { phase: 'report' }, { result: { status: 'SUCCESS', response: 'OK' } }].map(e => JSON.stringify(e)).join('\n');
+  assert.equal(await reviewWorkspace(realpathSync(PLUGIN_ROOT), { mode: 'all' }, async () => ({ stdout }),
+    { onStage: stage => stages.push(stage) }), 'OK');
+  assert.deepEqual(stages, ['正在读取源码', '正在分析代码', '正在整理报告']);
+});

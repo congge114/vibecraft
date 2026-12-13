@@ -89,3 +89,101 @@ test('visible composer ID wins over the sidebar even for identically named threa
   const read = new Function('document', 'return ' + codexContextExpression);
   assert.deepEqual(read({ querySelectorAll: () => [panel] }), { threadId: id, project: '' });
 });
+
+import { loadCodexWorkspaceReview } from '../lib/codex-workspace-review.mjs';
+import { computeWorkspaceFingerprint, evaluateStaleStatus } from '../lib/workspace-review-task.mjs';
+import { cancelCodexAudit, refreshAuditStaleness, runCodexAuditIntoState } from '../scripts/codex-workspace-audit.mjs';
+
+function initAuditRepo(cwd) {
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@localhost', ...args],
+    { cwd, encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  return git;
+}
+
+test('recent commit analyzes pinned blobs only, including initial and first-parent merge diffs', async t => {
+  const { cwd, load } = await fixture(t);
+  const git = initAuditRepo(cwd);
+  const review = () => loadCodexWorkspaceReview(cwd, undefined, { mode: 'recent-commit' });
+  assert.equal((await review()).latestCommit, null);
+  const path = join(cwd, 'main.js');
+  await writeFile(path, 'export const original = true;\n');
+  await writeFile(join(cwd, 'large.js'), 'x'.repeat(256 * 1024 + 1));
+  git('add', '.');
+  git('commit', '-qm', 'initial');
+  const initial = await review();
+  assert.equal(initial.latestCommit.isInitial, true);
+  assert.equal(initial.turns[0].turnKey, 'recent-commit');
+  assert.equal(initial.turns[0].coverage.analyzedCodeFiles, 1);
+  assert.match(initial.turns[0].fallbackReview.headline, /仓库首次提交/);
+  const timeline = await sessionTimeline(await load(), {});
+  assert.equal(timeline.isGitRepo, true);
+  assert.deepEqual(timeline.latestCommit, initial.latestCommit);
+  assert.equal('parents' in timeline.latestCommit, false);
+  await writeFile(path, '');
+  await writeFile(join(cwd, 'large.js'), 'const dirtyOnly = true;\n');
+  assert.deepEqual(await review(), initial);
+  git('restore', '.');
+  git('checkout', '-qb', 'topic');
+  await writeFile(join(cwd, 'topic.js'), 'const topic = true;\n');
+  git('add', '.');
+  git('commit', '-qm', 'topic');
+  git('checkout', '-q', 'main');
+  git('merge', '--no-ff', '-qm', 'merged', 'topic');
+  const merge = await review();
+  assert.equal(merge.latestCommit.isMerge, true);
+  assert.deepEqual(merge.turns[0].files.map(f => f.path), ['topic.js']);
+  assert.match(merge.turns[0].fallbackReview.headline, /合并提交，相对第一父提交对比/);
+});
+
+test('fingerprints capture repeated edits to dirty files and report unknown outside Git', async t => {
+  const { cwd } = await fixture(t);
+  const fp = () => computeWorkspaceFingerprint(cwd, { mode: 'all' });
+  const outside = await fp();
+  assert.equal(evaluateStaleStatus(outside, outside), 'unknown');
+  const git = initAuditRepo(cwd);
+  const file = join(cwd, 'a.js');
+  await writeFile(file, 'original');
+  git('add', '.');
+  git('commit', '-qm', 'initial');
+  await writeFile(file, 'dirty');
+  const first = await fp();
+  assert.equal(evaluateStaleStatus(first, await fp()), 'fresh');
+  await writeFile(file, 'dirty again');
+  assert.equal(evaluateStaleStatus(first, await fp()), 'stale');
+});
+
+test('audit cancellation and supersession guard late results and retain three completed reports', async t => {
+  const { cwd } = await fixture(t);
+  const state = {};
+  const request = { mode: 'file', text: 'main.js' };
+  await writeFile(join(cwd, request.text), 'first');
+  const done = [];
+  const run = fn => runCodexAuditIntoState(state, cwd, request, w => done.push(w.report), fn);
+  async function pending() {
+    let finish;
+    let started;
+    const ready = new Promise(resolve => { started = resolve; });
+    const task = run((root, req, command, { signal }) => new Promise(resolve => {
+      finish = resolve;
+      started(signal);
+    }));
+    return { signal: await ready, finish, task };
+  }
+  const cancelled = await pending();
+  assert.equal(cancelCodexAudit(state), true);
+  assert.equal(cancelled.signal.aborted, true);
+  cancelled.finish('cancelled');
+  await cancelled.task;
+  assert.equal(state.workspace.status, 'cancelled');
+  const old = await pending();
+  for (const report of ['1', '2', '3', '4']) await run(async () => report);
+  old.finish('late');
+  await old.task;
+  assert.deepEqual(done, ['1', '2', '3', '4']);
+  assert.deepEqual(state.auditHistory.map(e => e.report), ['4', '3', '2']);
+  assert.equal(state.workspace.report, '4');
+  assert.equal(state.workspace.staleStatus, 'fresh');
+  await writeFile(join(cwd, request.text), 'second');
+  assert.equal(await refreshAuditStaleness(state.workspace), 'stale');
+});

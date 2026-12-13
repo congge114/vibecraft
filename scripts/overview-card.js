@@ -1,3 +1,5 @@
+import { buildAuditFixPrompt } from '../lib/workspace-review-task.mjs';
+export const RENDERER_VERSION = '0.4.0-r1';
 import { appendInline, renderMarkdown } from '../lib/safe-markdown.mjs';
 
 // Runs in the desktop renderer. Keep the payload as plain text in the DOM.
@@ -163,17 +165,32 @@ function ensureOverviewCard(panel) {
   return card;
 }
 
+function trustedButton(label, handler) {
+  const button = element('button', label);
+  button.type = 'button';
+  button.onclick = event => { if (event.isTrusted) handler(); };
+  return button;
+}
+
 function ensureCardLayout(card, view) {
-  if (card.dataset.layoutVersion === '2' && view.querySelector('[data-role="turn-header"]')) return;
+  if (card.dataset.layoutVersion === '3' && view.querySelector('[data-role="turn-header"]')) return;
   delete card.dataset.formConversationId;
   delete card.dataset.summarySignature;
   delete card.dataset.updateSignature;
-  card.dataset.layoutVersion = '2';
+  card.dataset.layoutVersion = '3';
 
   const styles = document.createElement('style');
   styles.textContent = cardStyles();
-  const header = element('header');
+  const header = element('header', null, 'row');
+  header.style.justifyContent = 'space-between';
   header.append(element('h3', 'VibeCraft 改动解释'));
+
+  const mute = trustedButton('静音本会话', () => { card.toggleMute = true; });
+  mute.title = '仅折叠本会话卡片并暂停提示，不影响全局自动 AI 审查设置';
+  header.append(mute);
+  const bar = element('div', '本会话已静音（不影响自动 AI 审查设置）', 'row');
+  bar.dataset.slot = 'mute';
+  bar.append(trustedButton('恢复显示', () => { card.toggleMute = true; }));
 
   const summarySlot = element('div', null, 'stack');
   summarySlot.dataset.slot = 'summary';
@@ -193,12 +210,12 @@ function ensureCardLayout(card, view) {
   formSlot.dataset.slot = 'form';
   formSlot.dataset.section = 'workspace-audit';
   const formLabel = element('summary', '工作区审查');
-  formLabel.onclick = () => { formSlot.dataset.userOpen = String(!formSlot.open); };
+  formLabel.onclick = event => { if (!event.isTrusted) return; formSlot.dataset.userOpen = String(!formSlot.open); };
   formSlot.append(formLabel);
 
   const updateSlot = element('footer');
   updateSlot.dataset.slot = 'updates';
-  view.replaceChildren(styles, header, summarySlot, formSlot, updateSlot);
+  view.replaceChildren(styles, header, bar, summarySlot, formSlot, updateSlot);
 }
 
 function mountWorkspaceForm(card, formSlot, conversationId) {
@@ -241,7 +258,18 @@ function mountWorkspaceForm(card, formSlot, conversationId) {
   retry.onclick = event => {
     if (event.isTrusted && form.failedRequest) form.audit(form.failedRequest);
   };
-  controls.append(copyButton('复制结果', () => output.message), retry, clearResult);
+  const fix = copyButton('复制为待核实修复指令', () => buildAuditFixPrompt(output.message, form.failedRequest || {}));
+  const cancel = trustedButton('取消审查', () => {
+    card.cancelReview = true;
+    cancel.disabled = true;
+    cancel.textContent = '正在取消…';
+  });
+  const history = element('select');
+  history.setAttribute('aria-label', '最近审查结果');
+  history.onchange = event => { if (event.isTrusted) card.selectHistoryIndex = Number(history.value); };
+  const stale = element('div', null, 'row');
+  form.parts = { history, stale, fix, retry, cancel };
+  controls.append(copyButton('复制结果', () => output.message), fix, retry, clearResult);
 
   const draft = { mode: 'all' };
   const placeholders = { file: '文件相对路径，如 src/login.ts', business: '例如，订单取消后如何退款？' };
@@ -258,7 +286,7 @@ function mountWorkspaceForm(card, formSlot, conversationId) {
     submit.textContent = submitLabels[mode.value];
     card.reviewDraft = draft;
   }
-  mode.onchange = syncMode;
+  mode.onchange = event => { if (event.isTrusted) syncMode(); };
   input.oninput = () => { draft[mode.value] = input.value; };
   syncMode();
 
@@ -289,7 +317,7 @@ function mountWorkspaceForm(card, formSlot, conversationId) {
     formSlot.open = true;
     submitReview(reqMode, reqText);
   };
-  form.append(mode, input, paths, submit, output, controls);
+  form.append(mode, input, paths, submit, history, stale, output, cancel, controls);
   formSlot.append(form);
   card.dataset.formConversationId = conversationId;
 }
@@ -321,15 +349,26 @@ function updateWorkspaceForm(card, view, formSlot, conversationId, review, updat
   }
   submitBtn.disabled = Boolean(wsState?.busy || pending.reviewRequest);
   const modeLabel = { all: '整个项目', file: '指定文件', business: '按业务描述' }[wsState?.mode];
-  const elapsedSec = wsState?.busy && wsState?.startedAt ? Math.max(0, Math.floor((Date.now() - wsState.startedAt) / 1000)) : 0;
-  const failed = wsState?.status === 'error' && !submitBtn.disabled;
-  form.failedRequest = failed ? wsState : null;
-  let nextMsg = (failed ? wsState.error : wsState?.report) || wsState?.message || '';
+  clearInterval(form.elapsedTimer);
+  const progress = () => {
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - wsState.startedAt) / 1000));
+    return `${update.codex ? 'Codex' : 'AGY'} 正在审查${modeLabel || '工作区'}${wsState.stage ? ' · ' + wsState.stage : ''}${elapsedSec >= 2 ? `（已用 ${elapsedSec}s）` : ''}…`;
+  };
+  const errored = wsState?.status === 'error' && !submitBtn.disabled;
+  const failed = ['error', 'cancelled'].includes(wsState?.status) && !submitBtn.disabled;
+  form.failedRequest = wsState;
+  let nextMsg = (failed ? wsState.error || '审查已取消' : wsState?.report) || wsState?.message || '';
   if (pending.clearWorkspaceReview) nextMsg = '';
-  else if (wsState?.busy) nextMsg = `${update.codex ? 'Codex' : 'AGY'} 正在审查${modeLabel || '工作区'}${elapsedSec >= 2 ? `（已用 ${elapsedSec}s）` : ''}…`;
+  else if (wsState?.busy) {
+    nextMsg = progress();
+    form.elapsedTimer = setInterval(() => {
+      if (!form.isConnected) return clearInterval(form.elapsedTimer);
+      outputBox.textContent = outputBox.message = progress();
+    }, 1000);
+  }
   else if (pending.reviewRequest) nextMsg = '正在提交…';
 
-  outputBox.classList.toggle('refactor', failed);
+  outputBox.classList.toggle('refactor', errored);
   if (outputBox.message !== nextMsg || outputBox.failed !== failed) {
     outputBox.failed = failed;
     if (failed) outputBox.textContent = nextMsg;
@@ -339,8 +378,29 @@ function updateWorkspaceForm(card, view, formSlot, conversationId, review, updat
   outputBox.hidden = !nextMsg;
   const controls = form.querySelector('[data-role="review-controls"]');
   controls.hidden = !nextMsg || submitBtn.disabled;
-  controls.children[0].hidden = failed;
-  controls.children[1].hidden = !failed;
+  const { history, stale, fix, retry, cancel } = form.parts;
+  cancel.hidden = !wsState?.busy;
+  if (wsState?.busy && !card.cancelReview) {
+    cancel.disabled = false;
+    cancel.textContent = '取消审查';
+  }
+  controls.children[0].hidden = fix.hidden = failed;
+  retry.textContent = failed ? '重试' : '重新审查';
+  stale.hidden = !wsState?.report || !['stale', 'unknown'].includes(wsState.staleStatus);
+  if (!stale.hidden) {
+    const changed = wsState.staleStatus === 'stale';
+    stale.replaceChildren(element('span', changed ? '审查后代码已变化，以下结论可能已过期' : '无法确认当前报告是否最新',
+      changed ? 'refactor' : 'muted'), trustedButton('重新审查', () => form.audit(wsState)));
+  }
+  const entries = update.auditHistory || [];
+  history.hidden = entries.length < 2;
+  history.disabled = submitBtn.disabled;
+  const labels = entries.map(item => new Date(item.finishedAt).toLocaleString() + ' · ' + item.mode);
+  if (history.signature !== JSON.stringify(labels)) {
+    history.signature = JSON.stringify(labels);
+    history.replaceChildren(...labels.map((label, i) => new Option(label, i)));
+  }
+  history.selectedIndex = entries.findIndex(entry => entry.startedAt === wsState?.startedAt);
 }
 
 function renderMeter(label, score) {
@@ -540,7 +600,7 @@ function updateSummarySlot(card, summarySlot, conversationId, review, update, sa
   const turnBody = turnHeader.nextElementSibling;
   syncTurnHeader(turnHeader, conversationId, review, update, selectedTurnKey);
 
-  const summarySig = JSON.stringify([conversationId, review, update?.canAudit, update?.context, update?.emptyMessage]);
+  const summarySig = JSON.stringify([conversationId, review, update?.canAudit, update?.context, update?.emptyMessage, update?.latestCommit, update?.reviewMode, update?.duplicateProjects, update?.registerCommand]);
   if (card.dataset.summarySignature === summarySig) return;
   const expanded = new Map();
   if (sameConversation && turnBody.dataset.turnKey === review?.turnKey) {
@@ -550,6 +610,41 @@ function updateSummarySlot(card, summarySlot, conversationId, review, update, sa
   }
   turnBody.replaceChildren();
   turnBody.dataset.turnKey = review?.turnKey || '';
+  if (review?.newerTurnsCount > 0 && review.latestTurnKey) {
+    const banner = element('div', `已有 ${review.newerTurnsCount} 轮新改动`, 'row');
+    banner.append(trustedButton('回到最新', () => {
+      card.selectedTurnKey = review.latestTurnKey;
+      const select = turnHeader.querySelector('select');
+      if (select) select.value = review.latestTurnKey;
+    }));
+    turnBody.append(banner);
+  }
+  if (update?.codex && update.latestCommit) {
+    const sha = update.latestCommit.shortSha || String(update.latestCommit).slice(0, 7);
+    const row = element('div', null, 'row');
+    const recent = update.reviewMode === 'recent-commit';
+    const showRecent = () => { card.reviewMode = 'recent-commit'; };
+    const working = trustedButton('未提交改动', () => { card.reviewMode = 'working'; });
+    const commit = trustedButton('最近提交 · ' + sha, showRecent);
+    working.disabled = !recent;
+    commit.disabled = recent;
+    row.append(working, commit);
+    if (!review && !recent) row.append(trustedButton('查看最近一次提交 · ' + sha, showRecent));
+    turnBody.append(row);
+  }
+  if (update?.codex && update.duplicateProjects?.length > 1) {
+    for (const path of update.duplicateProjects) {
+      const radio = element('input');
+      radio.type = 'radio';
+      radio.name = 'project';
+      radio.onchange = event => { if (event.isTrusted && radio.checked) card.selectedProjectRoot = path; };
+      const label = element('label');
+      label.append(radio, path);
+      turnBody.append(label);
+    }
+  } else if (update?.codex && !update.canAudit && !update.duplicateProjects?.length && update.registerCommand) {
+    turnBody.append(copyButton('复制登记命令', () => update.registerCommand));
+  }
   renderSummaryBody(turnBody, review, expanded, update);
   card.dataset.summarySignature = summarySig;
 }
@@ -624,44 +719,72 @@ export function renderOverviewCard(conversationId, review, update) {
   }
 
   const old = document.querySelector('[data-vibecraft-overview]');
-  if (update?.codex && old && old.dataset.threadId !== (update.threadId || '')) old.remove();
+  if (update?.codex && old && (old.dataset.threadId !== (update.threadId || '') ||
+      old.dataset.workspaceRoot !== (update.workspaceRoot || ''))) old.remove();
   const card = ensureOverviewCard(panel);
-  if (update?.codex) card.dataset.threadId = update.threadId || '';
+  if (update?.codex) {
+    card.dataset.threadId = update.threadId || '';
+    card.dataset.workspaceRoot = update.workspaceRoot || '';
+  }
   const view = card.shadowRoot;
   ensureCardLayout(card, view);
 
   const sameConversation = card.dataset.conversationId === conversationId;
-  const pending = {
-    action: update ? card.dataset.updateAction : undefined,
-    reviewRequest: update && sameConversation ? card.reviewRequest : undefined,
-    selectedTurnKey: update && sameConversation ? card.selectedTurnKey : undefined,
-    clearWorkspaceReview: Boolean(update && sameConversation && card.clearWorkspaceReview),
-  };
-  delete card.reviewRequest;
-  delete card.selectedTurnKey;
-  delete card.clearWorkspaceReview;
-  delete card.dataset.updateAction;
-
-  updateWorkspaceForm(card, view, view.querySelector('[data-slot="form"]'), conversationId, review, update, pending);
-  updateSummarySlot(card, view.querySelector('[data-slot="summary"]'), conversationId, review, update, sameConversation, pending.selectedTurnKey);
-  if (update?.codex) {
-    const form = view.querySelector('[data-slot="form"]');
-    const summary = view.querySelector('[data-slot="summary"]');
-    if (form.nextElementSibling !== summary) {
-      form.style.marginBottom = '10px';
-      view.insertBefore(form, summary);
-    }
-  }
+  const pending = consumePendingActions(card, update && sameConversation);
+  const muted = Boolean(update?.muted);
+  view.querySelector('header button').hidden = !update || muted;
+  view.querySelector('[data-slot="mute"]').hidden = !muted;
+  const summarySlot = view.querySelector('[data-slot="summary"]');
+  const formSlot = view.querySelector('[data-slot="form"]');
   const updateSlot = view.querySelector('[data-slot="updates"]');
-  updateSlot.hidden = Boolean(update?.hideUpdates);
-  updateFooterSlot(card, updateSlot, update);
-
+  summarySlot.hidden = muted;
+  if (muted) {
+    clearInterval(formSlot.querySelector('form')?.elapsedTimer);
+    formSlot.hidden = true;
+    updateSlot.hidden = true;
+  } else {
+    updateWorkspaceForm(card, view, formSlot, conversationId, review, update, pending);
+    updateSummarySlot(card, summarySlot, conversationId, review, update, sameConversation, pending.selectedTurnKey);
+    if (update?.codex && formSlot.nextElementSibling !== summarySlot) {
+      formSlot.style.marginBottom = '10px';
+      view.insertBefore(formSlot, summarySlot);
+    }
+    updateSlot.hidden = Boolean(update?.hideUpdates);
+    updateFooterSlot(card, updateSlot, update);
+  }
   card.dataset.conversationId = conversationId;
   ensureConversationObserver();
   return { overview: true, rendered: true, conversationId, ...pending };
 }
 
+function consumePendingActions(card, allow) {
+  const pending = {};
+  if (allow && card.dataset.updateAction) pending.action = card.dataset.updateAction;
+  delete card.dataset.updateAction;
+  for (const key of ['reviewRequest', 'cancelReview', 'selectHistoryIndex', 'selectedTurnKey',
+    'clearWorkspaceReview', 'selectedProjectRoot', 'reviewMode', 'toggleMute']) {
+    if (allow && card[key] !== undefined) pending[key] = card[key];
+    delete card[key];
+  }
+  return pending;
+}
+
+function probeOverviewCard(conversationId, flags) {
+  const card = document.querySelector('[data-vibecraft-overview]');
+  const panel = flags?.codex ? visibleCodexPanel() : document.querySelector('[data-testid="overview-panel"]');
+  if (!card || !panel?.contains(card) || !card.shadowRoot || card.dataset.layoutVersion !== '3' ||
+      conversationId !== currentConversationId() || card.dataset.conversationId !== conversationId ||
+      (flags?.codex && card.dataset.threadId !== (flags.threadId || '')) ||
+      (flags?.codex && flags.project && identifyProject() !== flags.project)) return { needsRender: true };
+  return { rendered: true, overview: true, conversationId, ...consumePendingActions(card, true) };
+}
+
 const SERIALIZED_HELPERS = [
+  trustedButton,
+  buildAuditFixPrompt,
+  consumePendingActions,
+  identifyProject,
+  probeOverviewCard,
   currentConversationId,
   visibleCodexPanel,
   localThreadId,
@@ -691,4 +814,71 @@ const SERIALIZED_HELPERS = [
 export function buildOverviewExpression(conversationId, review, update) {
   const args = [conversationId, review, update].map(value => JSON.stringify(value)).join(',');
   return `(() => {\n${SERIALIZED_HELPERS}\nreturn renderOverviewCard(${args});\n})()`;
+}
+
+export function buildMountRendererExpression() {
+  return `(() => {
+    ${SERIALIZED_HELPERS}
+    globalThis.__vibecraftOverview = {
+      version: '${RENDERER_VERSION}', render: renderOverviewCard, probe: probeOverviewCard,
+      chunk(syncId, index, data, last) {
+        if (!index) { this.syncId = syncId; this.parts = []; }
+        if (this.syncId !== syncId || this.parts.length !== index) return { needsRender: true };
+        this.parts.push(data);
+        if (!last) return true;
+        const args = JSON.parse(this.parts.join(''));
+        this.parts = [];
+        return this.render(...args);
+      }
+    };
+    return true;
+  })()`;
+}
+
+function rendererCall(call) {
+  return `(r=>r?.version==='${RENDERER_VERSION}'?r.${call}:{needsMount:true})(globalThis.__vibecraftOverview)`;
+}
+
+export function buildDataUpdateExpression(conversationId, review, update) {
+  return rendererCall(`render(...${JSON.stringify([conversationId, review, update])})`);
+}
+
+export function buildProbeExpression(conversationId, flags = {}) {
+  return rendererCall(`probe(${JSON.stringify(conversationId)},${JSON.stringify(flags)})`);
+}
+
+let nextSyncId = 0;
+export async function syncOverview(evaluate, cache, key, conversationId, review, update, flags = {}) {
+  const json = JSON.stringify([conversationId, review, update]);
+  const previous = cache.get(key);
+  let mount = !previous;
+  if (previous === json) {
+    const probe = await evaluate(buildProbeExpression(conversationId, flags));
+    if (probe && !probe.needsMount && !probe.needsRender) return probe;
+    mount = !probe || probe.needsMount;
+  }
+  cache.delete(key);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (mount) await evaluate(buildMountRendererExpression());
+    let result;
+    if (Buffer.byteLength(json) <= 48 * 1024) {
+      result = await evaluate(buildDataUpdateExpression(conversationId, review, update));
+    } else {
+      const syncId = ++nextSyncId;
+      const size = 12 * 1024;
+      for (let i = 0; i < json.length; i += size) {
+        result = await evaluate(rendererCall(`chunk(${syncId},${i / size},${JSON.stringify(json.slice(i, i + size))},${i + size >= json.length})`));
+        if (result?.needsMount || result?.needsRender) break;
+      }
+    }
+    if (!result?.needsMount && !result?.needsRender) {
+      if (result?.rendered) {
+        if (cache.size >= 64) cache.delete(cache.keys().next().value);
+        cache.set(key, json);
+      }
+      return result;
+    }
+    mount = result.needsMount;
+  }
+  return { rendered: false, needsRender: true };
 }

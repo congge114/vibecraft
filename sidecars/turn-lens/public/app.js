@@ -427,8 +427,18 @@
     }
   }
 
+  $('return-latest').onclick = () => {
+    state.selectedTurnKey = state.latestEditedTurnKey;
+    renderTurnSelect();
+    renderSelectedTurn();
+  };
+
   function renderSelectedTurn() {
     const turn = getSelectedTurn();
+    const newer = state.turns.filter(item => item.files?.length && item.turnIndex > turn?.turnIndex).length;
+    const banner = $('newer-turns-banner');
+    banner.hidden = !newer || !state.latestEditedTurnKey;
+    banner.querySelector('span').textContent = `已有 ${newer} 轮新改动`;
     if (!turn) {
       els.emptyState.hidden = false;
       els.turnView.hidden = true;
@@ -524,6 +534,10 @@
       state.lastSyncAt = new Date().toLocaleTimeString();
       $('sync-status').hidden = true;
       els.liveDot.setAttribute('aria-label', '已连接');
+      if (mcp?.codex) {
+        if (!data.unchanged) renderProject(data);
+        syncAudit?.(data.auditHistory);
+      }
       if (data.unchanged) return true;
 
       const prevAutoTarget = state.latestEditedTurnKey || state.turns.at(-1)?.turnKey || '';
@@ -676,6 +690,69 @@
     }
   });
 
+  let syncAudit;
+  let projectSwitchSeq = 0;
+  let registered = [];
+  let recent = [];
+  const recentKey = 'vibecraft.recentProjects';
+
+  function projectOptions() {
+    const select = $('codex-project');
+    select.replaceChildren(new Option('选择项目', ''));
+    for (const path of new Set([mcp.workspaceRoot, ...recent, ...registered])) {
+      if (path) select.add(new Option(path, path));
+    }
+    select.value = mcp.workspaceRoot;
+    select.title = mcp.workspaceRoot;
+  }
+
+  function renderProject(data) {
+    const root = mcp.workspaceRoot;
+    if (root) {
+      recent = [root, ...recent.filter(path => path !== root)].slice(0, 5);
+      try { localStorage.setItem(recentKey, JSON.stringify(recent)); } catch {}
+    }
+    projectOptions();
+    const sha = data.latestCommit?.shortSha || String(data.latestCommit || '').slice(0, 7);
+    const working = mcp.reviewMode === 'working';
+    $('codex-working').disabled = working || !root;
+    $('codex-recent').disabled = !working || !sha;
+    $('codex-recent').textContent = sha ? '最近提交 · ' + sha : '最近提交';
+    $('view-recent').hidden = !working || !sha || Boolean(data.turns?.length);
+    $('view-recent').textContent = '查看最近一次提交 · ' + sha;
+  }
+
+  function initProjects() {
+    $('codex-project-bar').hidden = false;
+    try { recent = JSON.parse(localStorage.getItem(recentKey) || '[]').filter(path => typeof path === 'string').slice(0, 5); } catch {}
+    projectOptions();
+    void mcp.listProjects().then(paths => { registered = paths; projectOptions(); }).catch(() => {});
+    async function switchProject(path, mode) {
+      const seq = ++projectSwitchSeq;
+      try {
+        if (mode) await mcp.setReviewMode(mode);
+        else if (path) await mcp.loadWorkspace(path);
+        if (seq === projectSwitchSeq) $('codex-path-form').hidden = true;
+      } catch (error) {
+        if (seq === projectSwitchSeq) showToast(error.message);
+      } finally {
+        if (seq === projectSwitchSeq) projectOptions();
+      }
+    }
+    $('codex-project').onchange = event => switchProject(event.target.value);
+    $('codex-custom').onclick = () => {
+      const form = $('codex-path-form');
+      form.hidden = !form.hidden;
+      if (!form.hidden) $('codex-path').focus();
+    };
+    $('codex-path-form').onsubmit = event => {
+      event.preventDefault();
+      void switchProject($('codex-path').value.trim());
+    };
+    $('codex-working').onclick = () => switchProject(null, 'working');
+    $('codex-recent').onclick = $('view-recent').onclick = () => switchProject(null, 'recent-commit');
+  }
+
   function initWorkspaceAudit() {
     const panel = $('workspace-audit');
     const form = $('workspace-audit-form');
@@ -688,33 +765,79 @@
     const copyBtn = $('workspace-audit-copy');
     const clearBtn = $('workspace-audit-clear');
     const retry = $('workspace-audit-retry');
-    let rawReport = '';
-    let lastRequest;
+    const fix = $('workspace-audit-fix-prompt');
+    const cancel = $('workspace-audit-cancel');
+    const history = $('workspace-audit-history');
+    const stale = $('workspace-audit-stale');
+    let entries = [];
+    let current;
+    let controller;
+    let timer;
+    let root;
+    let cleared = false;
+
+    function display(job) {
+      current = job;
+      const done = job?.status === 'done';
+      report.replaceChildren();
+      if (done) window.vibecraftMarkdown.renderMarkdown(report, job.report);
+      report.hidden = copyBtn.hidden = fix.hidden = !done;
+      actions.hidden = !job;
+      retry.hidden = false;
+      retry.textContent = done ? '重新审查' : '重试';
+      status.hidden = done || !job;
+      status.classList.toggle('refactor', job?.status === 'error');
+      status.textContent = job?.error || (job?.status === 'cancelled' ? '审查已取消' : '');
+      stale.hidden = !done || !['stale', 'unknown'].includes(job.staleStatus);
+      stale.dataset.status = job?.staleStatus || '';
+      stale.querySelector('span').textContent = job?.staleStatus === 'stale'
+        ? '审查后代码已变化，以下结论可能已过期' : '无法确认当前报告是否最新';
+      history.selectedIndex = entries.findIndex(item => item.id === job?.id);
+    }
+    function setHistory(items) {
+      entries = (items || []).slice(0, 3);
+      history.replaceChildren(...entries.map((job, i) =>
+        new Option(new Date(job.finishedAt).toLocaleString() + ' · ' + job.mode, i)));
+      history.hidden = entries.length < 2;
+      history.selectedIndex = entries.findIndex(item => item.id === current?.id);
+    }
+    syncAudit = items => {
+      if (controller) return;
+      if (items) setHistory(items);
+      if (!current && !cleared && entries.length) display(entries[0]);
+      const selected = current;
+      if (selected?.status === 'done') {
+        void mcp.getAudit(selected.id).then(job => {
+          if (selected === current && !controller && job?.staleStatus !== selected.staleStatus)
+            display(job || { ...selected, staleStatus: 'unknown' });
+        }).catch(() => {
+          if (selected === current && !controller) display({ ...selected, staleStatus: 'unknown' });
+        });
+      }
+    };
+    history.onchange = () => { display(entries[Number(history.value)]); syncAudit(); };
+    clearBtn.onclick = () => { cleared = true; display(null); };
+    copyBtn.onclick = async () => showToast(await copyText(current.report) ? '已复制审查结果' : '复制失败');
+    fix.onclick = async () => {
+      const prompt = typeof window.buildAuditFixPrompt === 'function'
+        ? window.buildAuditFixPrompt(current.report, current) : current.report;
+      showToast(await copyText(prompt) ? '已复制待核实修复指令' : '复制失败');
+    };
+    cancel.onclick = () => { controller?.abort(); cancel.disabled = true; };
     form.audit = (scope, text) => {
       if (button.disabled) return;
       mode.value = scope;
       mode.dispatchEvent(new Event('change'));
-      input.value = text;
+      input.value = text || '';
       panel.scrollIntoView({ block: 'nearest' });
       form.requestSubmit();
     };
-    retry.onclick = () => { if (lastRequest) form.audit(...lastRequest); };
+    retry.onclick = $('workspace-audit-rerun-stale').onclick = () => { if (current) form.audit(current.mode, current.text); };
     const fields = {
       all: ['审查整个项目', ''],
       file: ['审查这个文件', '文件相对路径，例如 src/app.js'],
       business: ['解释业务代码', '描述一个业务，例如订单如何退款'],
     };
-    copyBtn?.addEventListener('click', async () => {
-      const ok = await copyText(rawReport);
-      showToast(ok ? '已复制审查结果' : '复制失败');
-    });
-    clearBtn?.addEventListener('click', () => {
-      rawReport = '';
-      report.replaceChildren();
-      report.hidden = true;
-      if (actions) actions.hidden = true;
-      status.hidden = true;
-    });
     mode.addEventListener('change', () => {
       const [label, hint] = fields[mode.value];
       if (mode.value === 'file') input.setAttribute('list', 'audit-paths');
@@ -726,35 +849,56 @@
       input.placeholder = hint;
       input.setAttribute('aria-label', hint);
     });
-    form.addEventListener('submit', async (event) => {
+    function busy(value) {
+      button.disabled = mode.disabled = input.disabled = history.disabled = value;
+      cancel.hidden = !value;
+      cancel.disabled = false;
+      if (!value) clearInterval(timer);
+    }
+    form.addEventListener('submit', async event => {
       event.preventDefault();
-      if (button.disabled) return;
-      button.disabled = mode.disabled = input.disabled = true;
+      if (controller) return;
+      const task = controller = new AbortController();
+      const request = { mode: mode.value, text: input.value.trim() };
+      let progress = { startedAt: Date.now() };
+      display(null);
+      busy(true);
       status.hidden = false;
-      lastRequest = [mode.value, input.value.trim()];
-      status.classList.remove('refactor');
-      rawReport = '';
-      report.replaceChildren();
-      status.textContent = '正在审查，完成后报告会显示在这里…';
-      report.hidden = true;
-      if (actions) actions.hidden = true;
+      function tick() {
+        const seconds = Math.floor((Date.now() - progress.startedAt) / 1000);
+        status.textContent = 'Codex 正在审查' + mode.selectedOptions[0].textContent +
+          (progress.stage ? ' · ' + progress.stage : '') + (seconds >= 2 ? '（已用 ' + seconds + 's）' : '') + '…';
+      }
+      tick();
+      timer = setInterval(tick, 1000);
       try {
-        rawReport = await mcp.auditWorkspace(...lastRequest);
-        window.vibecraftMarkdown.renderMarkdown(report, rawReport);
-        report.hidden = actions.hidden = !rawReport;
-        copyBtn.hidden = false;
-        retry.hidden = true;
-        status.hidden = true;
+        const job = await mcp.auditWorkspace(request.mode, request.text, {
+          signal: task.signal, onJob: job => { progress = job; },
+        });
+        if (controller !== task) return;
+        setHistory(job.history);
+        display(job);
       } catch (error) {
-        status.classList.add('refactor');
-        status.textContent = error.message;
-        actions.hidden = retry.hidden = false;
-        copyBtn.hidden = true;
+        if (controller === task) display({ ...request, status: 'error', error: error.message });
       } finally {
-        button.disabled = mode.disabled = input.disabled = false;
+        if (controller === task) {
+          controller = null;
+          busy(false);
+        }
       }
     });
-    function sync() { panel.hidden = !mcp.conversationId; }
+    function sync() {
+      panel.hidden = !mcp.workspaceRoot;
+      if (root === mcp.workspaceRoot) return;
+      root = mcp.workspaceRoot;
+      controller = null;
+      busy(false);
+      cleared = false;
+      setHistory([]);
+      display(null);
+      mode.value = 'all';
+      mode.dispatchEvent(new Event('change'));
+    }
     sync();
     window.addEventListener('vibecraft-timeline', sync);
   }
@@ -767,11 +911,8 @@
       const title = els.emptyState.querySelector('.empty-title');
       const description = els.emptyState.querySelector('.empty-desc');
       const emptyDescription = description.textContent.trim();
-      const workspaceInput = mcp.codex ? el('input', {
-        type: 'text', placeholder: '项目绝对路径', 'aria-label': '项目绝对路径',
-        className: 'text-input',
-      }) : null;
       if (mcp.codex) {
+        initProjects();
         initWorkspaceAudit();
         els.turnSelect.setAttribute('aria-label', '工作区改动');
         els.refreshBtn.setAttribute('aria-label', '刷新工作区改动');
@@ -785,24 +926,26 @@
         text: mcp.codex ? '加载当前项目' : '加载当前会话',
         onclick: async () => {
           try {
-            const path = workspaceInput?.value.trim();
-            if (path) await mcp.loadWorkspace(path);
-            else await mcp.requestCurrentConversation();
+            await mcp.requestCurrentConversation();
           }
           catch (error) { showToast(error.message); }
         },
       });
-      if (workspaceInput) els.emptyState.append(workspaceInput);
       els.emptyState.append(attach);
       function syncConversation() {
         const id = mcp.conversationId;
         attach.hidden = Boolean(id);
-        if (workspaceInput) workspaceInput.hidden = Boolean(id);
         title.textContent = mcp.codex
           ? (id ? '工作区没有待提交改动' : '加载当前项目的改动')
           : (id ? '本会话还没有代码改动' : '加载当前会话的改动');
         description.textContent = id && !mcp.codex ? emptyDescription : '加载后可在这里查看改动摘要、评分和逐文件差异。';
-        if (id !== state.conversationId) {
+        if (id !== state.conversationId || (mcp.codex && state.root !== mcp.workspaceRoot)) {
+          state.root = mcp.workspaceRoot;
+          state.turns = [];
+          state.lastSyncAt = '';
+          $('view-recent').hidden = true;
+          renderTurnSelect();
+          renderSelectedTurn();
           Object.assign(state, { conversationId: id, selectedTurnKey: '', latestEditedTurnKey: '', etag: '' });
           state.openDiffKeys.clear();
           state.closedDiffKeys.clear();

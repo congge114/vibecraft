@@ -1,7 +1,10 @@
+import { buildAuditFixPrompt } from '../lib/workspace-review-task.mjs';
+import { readCodexProjects } from '../lib/codex-projects.mjs';
+import { startAuditFingerprint, refreshAuditStaleness, auditView } from './overview.mjs';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { runCodexWorkspaceAudit } from './codex-workspace-audit.mjs';
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { isValidConversationId } from '../lib/paths.mjs';
 import { loadCodexWorkspaceReview } from '../lib/codex-workspace-review.mjs';
@@ -43,41 +46,83 @@ const tools = [
 ];
 const workspaceSchema = {
   type: 'object',
-  properties: { workspaceRoot: { type: 'string', description: 'Absolute path of the current local Git workspace' } },
+  properties: { mode: { type: 'string', enum: ['working', 'recent-commit'] }, workspaceRoot: { type: 'string', description: 'Absolute path of the current local Git workspace' } },
   additionalProperties: false,
 };
 const startReview = 'start_workspace_audit';
 const pollReview = 'get_workspace_audit';
 const auditJobs = new Map();
 
-function auditResult(name, args) {
+const cancelReview = 'cancel_workspace_audit';
+const listProjects = 'list_registered_projects';
+const auditHistoryByRoot = new Map();
+
+function jobView(job) {
+  return { ...auditView(job), history: (auditHistoryByRoot.get(job.root) || []).map(auditView) };
+}
+
+async function runJob(job) {
+  const { root, controller } = job;
+  try {
+    await startAuditFingerprint(root, job);
+    if (!job.busy) return;
+    job.stage = '调用 Codex';
+    const report = await runCodexWorkspaceAudit(root, { mode: job.mode, text: job.text }, undefined, {
+      signal: controller.signal, onStage: stage => { if (job.busy) job.stage = stage; },
+    });
+    if (!job.busy) return;
+    Object.assign(job, { status: 'done', report, busy: false, finishedAt: Date.now(), checkedAt: 0 });
+    const history = [job, ...(auditHistoryByRoot.get(root) || [])].slice(0, 3);
+    auditHistoryByRoot.delete(root);
+    if (auditHistoryByRoot.size >= 16) auditHistoryByRoot.delete(auditHistoryByRoot.keys().next().value);
+    auditHistoryByRoot.set(root, history);
+    await refreshAuditStaleness(root, job);
+  } catch (error) {
+    if (job.busy) {
+      const cancelled = error.code === 'ABORT_ERR' || error.name === 'AbortError' || controller.signal.aborted;
+      Object.assign(job, {
+        status: cancelled ? 'cancelled' : 'error',
+        error: cancelled ? '' : error.message,
+        busy: false,
+        finishedAt: Date.now(),
+      });
+    }
+  }
+}
+
+async function auditResult(name, args) {
   const now = Date.now();
   for (const [id, job] of auditJobs) {
-    if (job.expiresAt <= now) auditJobs.delete(id);
+    if (!job.busy && job.expiresAt <= now) auditJobs.delete(id);
   }
   const result = (audit, text, isError = false) => ({
     isError, content: [{ type: 'text', text }], _meta: { audit },
   });
-  if (name === pollReview) {
-    const job = auditJobs.get(args.id);
+  if (name === pollReview || name === cancelReview) {
+    const job = auditJobs.get(args.id) || [...auditHistoryByRoot.values()].flat().find(item => item.id === args.id);
+    if (job?.busy && name === cancelReview) {
+      Object.assign(job, { status: 'cancelled', busy: false, finishedAt: now });
+      job.controller.abort();
+    }
+    if (job) await refreshAuditStaleness(job.root, job);
     return job
-      ? result({ id: job.id, busy: job.busy, status: job.status, report: job.report, error: job.error }, '工作区审查状态。')
+      ? result(jobView(job), '工作区审查状态。')
       : result(null, '这次审查记录已过期或插件已重启。', true);
   }
   if (typeof args.workspaceRoot !== 'string' || !['all', 'file', 'business'].includes(args.mode)
       || (args.text !== undefined && (typeof args.text !== 'string' || args.text.length > 2000))) {
     return result(null, '请选择审查范围，并提供有效的项目目录。', true);
   }
-  const active = [...auditJobs.values()].find(job => job.root === args.workspaceRoot && job.busy);
+  const canonicalRoot = await realpath(args.workspaceRoot).catch(() => args.workspaceRoot);
+  const active = [...auditJobs.values()].find(job => job.root === canonicalRoot && job.busy);
   if (active) return result(null, '该项目已有一项审查正在进行。', true);
   if (auditJobs.size >= 32) return result(null, '审查记录已满，请稍后再试。', true);
-  const job = { id: randomUUID(), root: args.workspaceRoot, busy: true, status: 'running', report: '', error: '', expiresAt: now + 15 * 60_000 };
+  const job = { id: randomUUID(), root: canonicalRoot, busy: true, status: 'running', report: '', error: '', expiresAt: now + 15 * 60_000 };
+  Object.assign(job, { controller: new AbortController(), mode: args.mode, text: args.text || '',
+    startedAt: now, stage: '检查工作区', staleStatus: 'unknown' });
   auditJobs.set(job.id, job);
-  void runCodexWorkspaceAudit(args.workspaceRoot, args).then(
-    report => { job.status = 'done'; job.report = report; },
-    error => { job.status = 'error'; job.error = error.message; },
-  ).finally(() => { job.busy = false; });
-  return result({ id: job.id, busy: true, status: job.status, report: '', error: '' }, '已开始审查。');
+  void runJob(job);
+  return result(jobView(job), '已开始审查。');
 }
 
 const codexTools = [
@@ -118,6 +163,20 @@ const codexTools = [
     _meta: { ui: { resourceUri: uri, visibility: ['app'] } },
   },
   {
+    name: listProjects,
+    description: 'List registered local projects.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    _meta: { ui: { resourceUri: uri, visibility: ['app'] } },
+  },
+  {
+    name: cancelReview,
+    description: 'Cancel a running workspace audit.',
+    inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    _meta: { ui: { resourceUri: uri, visibility: ['app'] } },
+  },
+  {
     name: pollReview,
     description: 'Read the result of a workspace audit started from the VibeCraft panel.',
     inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
@@ -139,7 +198,7 @@ async function readPanel() {
     .replace('<link rel="stylesheet" href="/styles.css">', () => `<style>${css.body}</style>`)
     .replace('src="/logo.svg"', () => `src="data:image/svg+xml;base64,${Buffer.from(logo.body).toString('base64')}"`)
     .replace('<script src="/safe-markdown.js"></script>', () => `<script>${markdown.body}</script>`)
-    .replace('<script src="/app.js"></script>', () => `<script>${app.body}</script>`);
+    .replace('<script src="/app.js"></script>', () => `<script>window.buildAuditFixPrompt = ${buildAuditFixPrompt};\n${app.body}</script>`);
 }
 
 // A thread entrypoint opens with {}. Only use an unambiguous host-provided root.
@@ -159,12 +218,14 @@ async function workspaceResult(args) {
   const content = text => [{ type: 'text', text }];
   if (!workspace) return { content: content('请加载当前 Codex 项目的 Git 改动。') };
   try {
-    const timeline = await loadCodexWorkspaceReview(workspace, args.etag);
+    const reviewMode = args.mode === 'recent-commit' ? args.mode : 'working';
+    const timeline = await loadCodexWorkspaceReview(workspace, args.etag, { mode: reviewMode });
+    const auditHistory = (auditHistoryByRoot.get(timeline.workspaceRoot || workspace) || []).map(auditView);
     const turn = timeline.turns?.[0];
     const text = timeline.unchanged ? '工作区改动已是最新。' : turn
       ? `VibeCraft 工作区审查包含 ${turn.files.length} 个文件（+${turn.totalAdded} / -${turn.totalRemoved}）。`
       : '当前 Git 工作区没有待提交改动。';
-    return { content: content(text), _meta: { timeline } };
+    return { content: content(text), _meta: { timeline, reviewMode, auditHistory } };
   } catch (error) {
     return { isError: true, content: content(error.cmd ? '读取 Git 工作区改动失败。' : error.message) };
   }
@@ -205,12 +266,16 @@ async function handle({ method, params = {} }) {
       return {
         protocolVersion: protocolVersions.has(params.protocolVersion) ? params.protocolVersion : '2025-11-25',
         capabilities: { tools: {}, resources: {} },
-        serverInfo: { name: 'vibecraft-turn-lens', version: '0.3.4' },
+        serverInfo: { name: 'vibecraft-turn-lens', version: '0.4.0' },
       };
     case 'ping': return {};
     case 'tools/list': return { tools: codex ? codexTools : tools };
     case 'tools/call':
-      if (codex && [startReview, pollReview].includes(params.name)) return auditResult(params.name, params.arguments ?? {});
+      if (codex && params.name === listProjects) {
+        const { paths } = readCodexProjects();
+        return { content: [{ type: 'text', text: '已登记项目' }], _meta: { projects: paths, ...(hostWorkspace ? { hostWorkspace } : {}) } };
+      }
+      if (codex && [startReview, pollReview, cancelReview].includes(params.name)) return auditResult(params.name, params.arguments ?? {});
       if (codex && codexTools.some(tool => tool.name === params.name)) {
         return workspaceResult(params.arguments ?? {});
       }

@@ -8,8 +8,8 @@ import { runCodexWorkspaceAudit, runCodexAuditIntoState } from '../scripts/codex
 import { fileURLToPath } from 'node:url';
 import { recordHookEdit } from '../lib/review-store.mjs';
 import { startStandaloneServer } from '../sidecars/turn-lens/main.mjs';
-import { buildOverviewPayload, toPlainSummary } from '../scripts/overview.mjs';
-import { buildOverviewExpression, renderOverviewCard } from '../scripts/overview-card.js';
+import { buildOverviewPayload, toPlainSummary, startAuditFingerprint, refreshAuditStaleness } from '../scripts/overview.mjs';
+import { buildOverviewExpression, renderOverviewCard, syncOverview, RENDERER_VERSION } from '../scripts/overview-card.js';
 import { checkOverviewUpdate, installOverviewUpdate } from '../scripts/overview-updates.mjs';
 import { reviewWorkspace } from '../scripts/overview-review.mjs';
 
@@ -52,6 +52,9 @@ test('Overview builds a bounded, structured payload for the selected edited turn
   const payload = buildOverviewPayload(timeline, first.turnKey);
   assert.equal(buildOverviewPayload(timeline, 'missing').turnKey, latest.turnKey);
   assert.equal(payload.turnKey, first.turnKey);
+  assert.equal(payload.latestTurnKey, latest.turnKey);
+  assert.equal(payload.newerTurnsCount, 1);
+  assert.equal(buildOverviewPayload(timeline).newerTurnsCount, 0);
   assert.deepEqual(payload.turns, [
     { turnKey: 'turn-3', turnIndex: 3, fileCount: 1 },
     { turnKey: 'turn-1', turnIndex: 1, fileCount: 32 },
@@ -272,7 +275,10 @@ test('Codex thread entrypoint reviews a local Git workspace and detects later ed
     ]);
     assert.deepEqual(catalog.tools[0]._meta['openai/ui'].entrypoints, [{ type: 'thread' }]);
     const auditTools = catalog.tools.filter(tool => /workspace_audit$/.test(tool.name));
-    assert.equal(auditTools.length, 2);
+    assert.equal(auditTools.length, 3);
+    assert.ok(auditTools.some(tool => tool.name === 'cancel_workspace_audit'));
+    assert.deepEqual(catalog.tools.find(tool => tool.name === 'list_registered_projects')._meta.ui.visibility, ['app']);
+    assert.deepEqual(result._meta.auditHistory, []);
     for (const tool of auditTools) assert.deepEqual(tool._meta.ui.visibility, ['app']);
     const [panel, expired] = invoke([
       ['resources/read', { uri: catalog.tools[0]._meta.ui.resourceUri }],
@@ -313,6 +319,16 @@ test('Codex thread entrypoint reviews a local Git workspace and detects later ed
     assert.equal(invoke([request])[0]._meta.timeline.unchanged, true);
     writeFileSync(join(cwd, 'new.js'), 'const newFile = 2;\n');
     assert.notEqual(invoke([request])[0]._meta.timeline.etag, result._meta.timeline.etag);
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-qm', 'first'], { cwd });
+    const [recent, cancelled, projects] = invoke([
+      ['tools/call', { name: 'refresh_workspace_review', arguments: { workspaceRoot: cwd, mode: 'recent-commit' } }],
+      ['tools/call', { name: 'cancel_workspace_audit', arguments: { id: 'expired' } }],
+      ['tools/call', { name: 'list_registered_projects', arguments: {} }],
+    ]);
+    assert.equal(recent._meta.timeline.turns[0].turnKey, 'recent-commit');
+    assert.ok(recent._meta.timeline.latestCommit?.shortSha);
+    assert.equal(cancelled.isError, true);
+    assert.ok(Array.isArray(projects._meta.projects));
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
@@ -414,6 +430,9 @@ test('overview preserves fallback coverage and serializes both Markdown helpers'
   assert.match(expression, /function renderMarkdown/);
   assert.match(expression, /复制深度解读指令/);
   assert.match(expression, /审查此文件/);
+  for (const marker of ['function buildAuditFixPrompt', 'function consumePendingActions', 'function probeOverviewCard',
+    '静音本会话', '恢复显示', '回到最新', '查看最近一次提交', 'duplicateProjects', '复制登记命令', '取消审查',
+    '审查后代码已变化', '复制为待核实修复指令', '最近审查结果']) assert.ok(expression.includes(marker), marker);
   assert.doesNotMatch(expression, /requestSubmit\(/);
   assert.doesNotThrow(() => new Function('return () => ' + expression));
 });
@@ -429,4 +448,53 @@ test('invalid file audit keeps the failure separate from the report and retains 
   assert.ok(state.workspace.error);
   assert.equal(state.workspace.report, '');
   assert.equal(state.workspace.text, request.text);
+});
+
+test('syncOverview mounts once, probes, chunks UTF-8 data and recovers after reload', async () => {
+  const host = {};
+  const cache = new Map();
+  const calls = [];
+  const evaluate = async expression => {
+    calls.push(expression);
+    const value = new Function('globalThis', 'return ' + expression)(host);
+    if (value === true && expression.includes('function renderOverviewCard')) {
+      assert.equal(host.__vibecraftOverview.version, RENDERER_VERSION);
+      host.__vibecraftOverview.render = (id, review) => ({ rendered: true, review });
+      host.__vibecraftOverview.probe = () => ({ rendered: true, toggleMute: true });
+    }
+    return value;
+  };
+  const sync = review => syncOverview(evaluate, cache, 'page', 'conv', review, {});
+  assert.equal((await sync('a')).review, 'a');
+  assert.equal(calls.length, 2);
+  assert.equal((await sync('a')).toggleMute, true);
+  assert.ok(calls.at(-1).length < 180);
+  assert.equal((await sync('b')).review, 'b');
+  assert.equal(calls.length, 4);
+  const big = '变😀'.repeat(12000);
+  assert.equal((await sync(big)).review, big);
+  assert.ok(calls.slice(4).filter(call => call.includes('r.chunk(')).length > 1);
+  host.__vibecraftOverview.probe = () => ({ needsRender: true });
+  assert.equal((await sync(big)).review, big);
+  delete host.__vibecraftOverview;
+  assert.equal((await sync(big)).review, big);
+  assert.equal(calls.filter(call => call.includes('function renderOverviewCard')).length, 2);
+});
+
+test('overview audit staleness detects file edits after audit starts', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'vibecraft-stale-'));
+  try {
+    execFileSync('git', ['init', '-q'], { cwd });
+    writeFileSync(join(cwd, 'a.js'), 'export const v = 1;\n');
+    const state = { status: 'done', mode: 'file', text: 'a.js' };
+    await startAuditFingerprint(cwd, state);
+    await refreshAuditStaleness(cwd, state);
+    assert.equal(state.staleStatus, 'fresh');
+    writeFileSync(join(cwd, 'a.js'), 'export const v = 2;\n');
+    state.checkedAt = 0;
+    await refreshAuditStaleness(cwd, state);
+    assert.equal(state.staleStatus, 'stale');
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });

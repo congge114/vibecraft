@@ -3,7 +3,7 @@ import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { describeWorkspaceReview } from '../lib/workspace-review-task.mjs';
+import { computeWorkspaceFingerprint, describeWorkspaceReview, evaluateStaleStatus } from '../lib/workspace-review-task.mjs';
 
 const exec = promisify(execFile);
 
@@ -21,7 +21,7 @@ async function codexBinary() {
   return access(local).then(() => local, () => 'codex');
 }
 
-export async function runCodexWorkspaceAudit(root, request, command = run) {
+export async function runCodexWorkspaceAudit(root, request, command = run, { signal } = {}) {
   const { cwd, task } = await describeWorkspaceReview(root, request);
   const prompt = [
     '对当前项目做只读分析。只查看当前项目的源码，不修改文件，不运行项目脚本，不调用外部工具或联网。',
@@ -36,11 +36,14 @@ export async function runCodexWorkspaceAudit(root, request, command = run) {
       'exec', '--sandbox', 'read-only', '--ephemeral', '--skip-git-repo-check',
       '--disable', 'plugins', '--disable', 'hooks',
       '--output-last-message', reportPath, '--', prompt,
-    ], { cwd, timeout, maxBuffer: 4 * 1024 * 1024 });
+    ], { cwd, timeout, signal, maxBuffer: 4 * 1024 * 1024 });
     const report = (await readFile(reportPath, 'utf8').catch(() => '')).trim();
     if (!report) throw new Error('Codex 已结束审查，但最终回复为空。');
     return report;
   } catch (error) {
+    if (signal?.aborted || error.code === 'ABORT_ERR' || error.name === 'AbortError') {
+      throw Object.assign(new Error('Codex 审查已取消。'), { code: 'ABORT_ERR' });
+    }
     if (error.code === 'ENOENT') throw new Error('无法启动 Codex CLI，请检查本机安装。');
     if (error.killed) throw new Error('Codex 审查未在 10 分钟内完成。');
     if (error.stderr) {
@@ -53,20 +56,55 @@ export async function runCodexWorkspaceAudit(root, request, command = run) {
   }
 }
 
-export async function runCodexAuditIntoState(state, root, request, onDone) {
-  const workspace = { status: 'running', busy: true, mode: request.mode, text: request.text || '',
-    startedAt: Date.now(), report: '', error: '', message: '' };
+export function cancelCodexAudit(state) {
+  if (!state.auditController || !state.workspace?.busy) return false;
+  const controller = state.auditController;
+  state.auditSeq++;
+  state.auditController = null;
+  Object.assign(state.workspace, { status: 'cancelled', busy: false, message: '审查已取消。', finishedAt: Date.now() });
+  controller.abort();
+  return true;
+}
+
+export async function refreshAuditStaleness(workspace) {
+  if (!workspace?.startFingerprint || !workspace.root) return 'unknown';
+  const current = await computeWorkspaceFingerprint(workspace.root, workspace);
+  workspace.staleStatus = evaluateStaleStatus(workspace.startFingerprint, current);
+  return workspace.staleStatus;
+}
+
+export async function runCodexAuditIntoState(state, root, request, onDone, auditFn = runCodexWorkspaceAudit) {
+  const id = state.auditSeq = (state.auditSeq || 0) + 1;
+  state.auditController?.abort();
+  const controller = state.auditController = new AbortController();
+  const workspace = { id, root, status: 'running', busy: true, mode: request.mode, text: request.text || '',
+    startedAt: Date.now(), report: '', error: '', message: '', staleStatus: 'unknown' };
   state.workspace = workspace;
+  const active = () => state.auditSeq === id && state.workspace === workspace;
   try {
-    workspace.report = await runCodexWorkspaceAudit(root, request);
-    workspace.status = 'done';
-    workspace.message = workspace.report;
+    const startFingerprint = await computeWorkspaceFingerprint(root, request);
+    if (!active()) return;
+    workspace.startFingerprint = startFingerprint;
+    const report = await auditFn(root, request, run, { signal: controller.signal });
+    if (!active()) return;
+    const current = await computeWorkspaceFingerprint(root, request);
+    if (!active()) return;
+    const entry = { id, mode: workspace.mode, text: workspace.text, report, startedAt: workspace.startedAt,
+      finishedAt: Date.now(), startFingerprint, staleStatus: evaluateStaleStatus(startFingerprint, current), root };
+    Object.assign(workspace, entry, { status: 'done', message: report });
+    state.auditHistory = [entry, ...(state.auditHistory || [])].slice(0, 3);
   } catch (error) {
-    workspace.status = 'error';
-    workspace.error = error.message;
-    workspace.message = workspace.error;
+    if (!active()) return;
+    const cancelled = error.code === 'ABORT_ERR' || error.name === 'AbortError' || controller.signal.aborted;
+    workspace.status = cancelled ? 'cancelled' : 'error';
+    workspace.error = cancelled ? '' : error.message;
+    workspace.message = cancelled ? '审查已取消。' : error.message;
+    workspace.finishedAt = Date.now();
   } finally {
-    workspace.busy = false;
-    onDone?.(workspace);
+    if (active()) {
+      state.auditController = null;
+      workspace.busy = false;
+      onDone?.(workspace);
+    }
   }
 }

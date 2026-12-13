@@ -11,9 +11,9 @@ VibeCraft 是一个零运行时第三方依赖的开源代码工艺 Skill + 双�
    - **14 条静态代码异味规则 + 多样性排序**：除重复与过度抽象外，还覆盖空 `catch` 静默吞异常、异步函数混用同步阻塞 I/O、高危动态执行 / 原生 HTML 注入、疑似硬编码密钥、复杂单行条件、嵌套三元及残留 `debugger` / `TODO`；同类建议首轮限流 3 条，避免单一告警刷屏。
 
 2. **Antigravity + Codex 双端右侧栏总览卡片**
-   - 无需手动切出对话，直接在右侧栏展示：**一句话改动结论、复用/克制双轴评分、按严重级别排序的审查建议、单条/一键「复制全部指令」、文件列表与内联 Diff 预览**。
-   - **内置三模式只读工作区审查**：支持一键审查「整个项目」「指定文件」或按业务描述解读「业务逻辑」，支持「复制结果」与「清空」。
-   - **内置校验式在线更新**：卡片底部「检查更新」读取 [congge114/vibecraft](https://github.com/congge114/vibecraft/releases) 稳定标签，自动校验 Tag SHA、`HEAD` 提交一致性与 `plugin.json` 后安装。
+   - 无需手动切出对话，直接在右侧栏展示：**一句话改动结论、饱和双轴评分与覆盖范围披露、按严重级别排序的审查建议、单条/一键「复制全部指令」、文件列表与内联 Diff 预览**；查看旧轮次时自动提示「已有 N 轮新改动 [回到最新]」，支持单会话「静音本会话 / 恢复显示」（不影响全局自动 AI 审查设置）。
+   - **内置三模式可控只读工作区审查**：支持「整个项目」「指定文件（或点击文件卡片一键审查）」与「按业务描述」，支持**随时取消、真实阶段/计时反馈、失败重试、复制结果、复制为「待核实修复指令」**、保留最近 3 份结果以及**代码变更后过期报告提醒**。
+   - **三层轻量 CDP 同步 + 校验式在线更新**：渲染器按版本一次性挂载，稳态轮询仅发送极小探针；卡片底部「检查更新」读取 [congge114/vibecraft](https://github.com/congge114/vibecraft/releases) 稳定标签，自动校验 Tag SHA、`HEAD` 提交一致性与 `plugin.json` 后安装。
 
 3. **Antigravity 与 Codex 能力对比**
 
@@ -88,9 +88,9 @@ codex plugin add vibecraft@vibecraft-local
 ```
 
 安装后打开新会话：
-1. 在右侧「新建标签页 → 更多工具」中选择 **「VibeCraft 改动解释」**，填入项目绝对路径即可查看当前 Git 工作区改动、双轴评分、14 条规则静态体检与逐文件 Diff。
+1. 在右侧「新建标签页 → 更多工具」中选择 **「VibeCraft 改动解释」**，顶部常驻紧凑项目切换器（记忆最近 5 个项目 + 已登记清单 + 自定义路径）并支持在「未提交改动 / 最近一次提交」之间一键切换。
 2. 也可在对话中直接让 Codex 调用工具，例如发送「用 VibeCraft 查看当前项目的 Git 改动」。
-3. 面板内支持直接发起 **只读工作区审查**（MCP 工具 `start_workspace_audit` / `get_workspace_audit`，底层运行 `codex exec --sandbox read-only --ephemeral`），并一键「复制重构指令」或「复制结果」。
+3. 面板内支持直接发起 **只读工作区审查**（MCP 工具 `start_workspace_audit` / `get_workspace_audit` / `cancel_workspace_audit`，底层运行 `codex exec --sandbox read-only --ephemeral`），支持取消、重试、过期提示、最近 3 份结果切换，并一键「复制结果」或「复制为待核实修复指令」。
 
 ### Windows 和 macOS 桌面右栏自动识别
 
@@ -135,13 +135,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-codex-
 
 安装器优先从本机客户端读取 Codex 专用图标，缺少该资源时使用原应用图标。若安装位置特殊，运行安装命令前先设置 `VIBECRAFT_CODEX_APP` 为可执行文件的完整路径。启动器图标只影响 Finder 和固定的入口，正在运行的官方客户端仍使用自己的图标。原有命令行启动方式仍可用。
 
-1. 默认自动识别。如果需要备用清单，可在 `~/Library/Application Support/VibeCraft/projects.json` 写入本地 Git 项目绝对路径数组。
-   ```json
-   [
-     "/path/to/your-project-a",
-     "/path/to/your-project-b"
-   ]
+1. 默认自动识别；也可随时用命令登记备用项目（**热重载，免重启 Codex**；若存在同名目录，右栏会弹出显式单选消歧）：
+   ```bash
+   # 在任意目录登记当前目录或指定绝对路径
+   npm run codex:project -- add /path/to/your-project
+   npm run codex:project -- list
+   npm run codex:project -- remove /path/to/your-project
    ```
+   （也可直接运行 `node ~/Library/Application\ Support/VibeCraft/runtime/scripts/codex-project.mjs add "$PWD"`。）
 2. 先完全退出使用同一配置目录的 ChatGPT / Codex 窗口，然后启动：
    ```bash
    # 使用独立的 VibeCraft CodexProfile（默认）
@@ -166,6 +167,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-codex-
 ```bash
 # 运行完整单元测试与 UI / 更新冒烟测试
 npm test
+
+# 登记 / 查看 / 移除 Codex 备用项目清单（热重载免重启）
+npm run codex:project -- list
 
 # 只读环境自检（排查 Node、Git、插件、CDP、Codex CLI 与启动器）
 npm run doctor
@@ -205,10 +209,12 @@ vibecraft/
 │   ├── review-store.mjs                # Hook + Transcript + AI Review 状态融合与 ETag
 │   ├── review-presenter.mjs            # 原生 Artifact 文档同步与零 Token 内联卡片渲染
 │   ├── ai-reviewer.mjs                 # BYOK LLM 调用、Schema 校验与本地兜底解释
-│   ├── codex-workspace-review.mjs      # Codex Git 工作区改动分析与预览引擎
+│   ├── codex-projects.mjs              # Codex projects.json 跨平台读写、重名分组与登记引擎
+│   ├── codex-workspace-review.mjs      # Codex Git 工作区 / 最近一次提交（严格 Git Blob）分析引擎
 │   ├── safe-markdown.mjs               # 双端共享纯 DOM 安全 Markdown 渲染器
 │   └── workspace-review-task.mjs       # 双端共享三模式只读工作区审查提示构造
 ├── scripts/                            # 钩子、双端总览卡片、MCP 服务与安装脚本
+│   ├── codex-project.mjs               # Codex 项目登记 CLI（add / list / remove）
 │   ├── doctor.mjs                      # 只读环境自检 CLI（npm run doctor）
 │   ├── hook.mjs                        # Antigravity 生命周期钩子入口
 │   ├── vibecraft-cli.mjs               # 审查读取 / 写入 / 状态管理 CLI

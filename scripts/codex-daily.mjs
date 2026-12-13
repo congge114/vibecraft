@@ -1,76 +1,126 @@
 import { spawn } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { basename, isAbsolute, join } from 'node:path';
+import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { loadCodexWorkspaceReview } from '../lib/codex-workspace-review.mjs';
 import { identifySession, sessionTimeline } from '../lib/codex-session.mjs';
-import { runCodexAuditIntoState } from './codex-workspace-audit.mjs';
+import { resolveCodexHome, readCodexProjects, groupProjectsByName } from '../lib/codex-projects.mjs';
+import { cancelCodexAudit, runCodexAuditIntoState } from './codex-workspace-audit.mjs';
 import { windowsTransport } from './codex-windows.mjs';
-import { buildOverviewPayload } from './overview.mjs';
-import { buildOverviewExpression, codexContextExpression } from './overview-card.js';
+import { buildOverviewPayload, refreshAuditStaleness, auditView } from './overview.mjs';
+import { syncOverview, codexContextExpression } from './overview-card.js';
 import { createOverviewUpdater } from './overview-updates.mjs';
 
 const windows = process.platform === 'win32';
-const home = windows ? join(process.env.LOCALAPPDATA, 'VibeCraft') : join(homedir(), 'Library/Application Support/VibeCraft');
+const home = resolveCodexHome();
 const updater = createOverviewUpdater({ target: join(home, 'runtime'), mode: 'codex-runtime' });
-let projects = [];
-try {
-  const parsed = JSON.parse((await readFile(join(home, 'projects.json'), 'utf8')).replace(/^\uFEFF/, ''));
-  if (Array.isArray(parsed)) projects = parsed.filter(path => typeof path === 'string' && isAbsolute(path));
-} catch {
-  projects = [];
-}
-const roots = new Map();
-for (const path of projects) {
-  const name = basename(path);
-  roots.set(name, roots.has(name) ? null : path);
-}
-
+let projectsStamp;
+let roots = new Map();
 const states = new Map();
-async function refresh(state, threadId, manual) {
-  const session = await identifySession(threadId, state.lookup).catch(() => null);
-  if (session) return sessionTimeline(session, state.tracker, join(home, 'history'));
-  if (manual) return { ...await loadCodexWorkspaceReview(manual), context: '已登记项目 · ' + basename(manual) };
-  return { turns: [] };
+const cdpCache = new Map();
+const registerScript = fileURLToPath(new URL('./codex-project.mjs', import.meta.url));
+const registerCommand = `node ${JSON.stringify(registerScript)} add "<项目绝对路径>"`;
+
+function reloadProjects() {
+  const { exists, mtimeMs, paths } = readCodexProjects(home);
+  const stamp = exists ? mtimeMs : null;
+  if (stamp === projectsStamp) return;
+  roots = groupProjectsByName(paths);
+  projectsStamp = stamp;
+  for (const state of states.values()) state.refreshAt = 0;
 }
 
-async function update(title, evaluate) {
+async function refresh(state, threadId, candidates) {
+  const session = await identifySession(threadId, state.lookup).catch(() => null);
+  let timeline;
+  if (session) timeline = await sessionTimeline(session, state.tracker, join(home, 'history'));
+  if (!timeline?.workspaceRoot && candidates.length > 1 && !candidates.includes(state.disambiguatedRoot)) {
+    return { turns: [], duplicateProjects: candidates, emptyMessage: '请选择本会话对应的项目目录。' };
+  }
+  const root = timeline?.workspaceRoot || (candidates.length === 1 ? candidates[0] : state.disambiguatedRoot);
+  if (!root) return { turns: [] };
+  if (root !== state.timeline?.workspaceRoot) {
+    state.reviewMode = 'working';
+    state.commitTimeline = null;
+  }
+  if (timeline && state.reviewMode === 'working') {
+    if (!timeline.latestCommit) {
+      const git = await loadCodexWorkspaceReview(root, '', { mode: 'working' }).catch(() => null);
+      if (git) timeline.latestCommit = git.latestCommit;
+    }
+    return timeline;
+  }
+  if (state.reviewMode === 'recent-commit') {
+    const commit = await loadCodexWorkspaceReview(root, state.commitTimeline?.etag, { mode: 'recent-commit' });
+    if (!commit.unchanged) state.commitTimeline = commit;
+    return { ...state.commitTimeline, context: timeline?.context || '已登记项目 · ' + basename(root) };
+  }
+  return { ...await loadCodexWorkspaceReview(root, '', { mode: 'working' }),
+    context: timeline?.context || '已登记项目 · ' + basename(root) };
+}
+
+async function update(title, evaluate, targetId) {
   const context = await evaluate(codexContextExpression);
   if (!context) return;
   const { project, threadId } = context;
-  const manual = roots.get(project);
+  const candidates = roots.get(project) || [];
   const key = threadId || 'project:' + project;
   if (!states.has(key)) {
     if (states.size >= 8) states.delete(states.keys().next().value);
-    states.set(key, { refreshAt: 0, lookup: {}, tracker: {} });
+    states.set(key, { refreshAt: 0, lookup: {}, tracker: {}, timeline: { turns: [] }, reviewMode: 'working', auditHistory: [], muted: false });
   }
   const state = states.get(key);
-  if (Date.now() >= state.refreshAt) {
+  if (!state.muted && Date.now() >= state.refreshAt) {
+    if (!candidates.includes(state.disambiguatedRoot)) state.disambiguatedRoot = null;
     state.refreshAt = Date.now() + 6000;
     let next;
-    try { next = await refresh(state, threadId, manual); }
+    try { next = await refresh(state, threadId, candidates); }
     catch { next = { turns: [], emptyMessage: '无法读取当前目录的改动，请检查目录权限和 Git 安装。' }; }
     if (next.workspaceRoot !== state.timeline?.workspaceRoot) {
+      cancelCodexAudit(state);
       state.selected = null;
       state.workspace = null;
+      state.auditHistory = [];
     }
     state.timeline = next;
   }
-  const { workspaceRoot: root, emptyMessage } = state.timeline;
+  const { workspaceRoot: root, emptyMessage, duplicateProjects, latestCommit } = state.timeline;
+  if (!state.muted) await refreshAuditStaleness(root, state.workspace);
   const options = { codex: true, project: threadId ? '' : project, threadId, context: state.timeline.context,
-    emptyMessage, canAudit: Boolean(root), workspace: state.workspace, ...updater.snapshot() };
-  const review = buildOverviewPayload(state.timeline, state.selected);
-  const result = await evaluate(buildOverviewExpression(title, review, options));
-  if (result?.selectedTurnKey) state.selected = result.selectedTurnKey === state.timeline.latestEditedTurnKey ? null : result.selectedTurnKey;
-  if (result?.rendered && !state.mounted) {
+    emptyMessage, workspaceRoot: root, canAudit: Boolean(root), duplicateProjects, registerCommand: !root ? registerCommand : undefined,
+    muted: state.muted, reviewMode: state.reviewMode, latestCommit, workspace: auditView(state.workspace),
+    auditHistory: state.auditHistory.map(auditView), ...updater.snapshot() };
+  const review = state.muted ? null : buildOverviewPayload(state.timeline, state.selected);
+  const result = await syncOverview(evaluate, cdpCache, targetId, title, review, options,
+    { codex: true, threadId, project: threadId ? '' : project });
+  if (!result?.rendered) return;
+  if (result.toggleMute) {
+    state.muted = !state.muted;
+    state.refreshAt = 0;
+  }
+  if (duplicateProjects?.includes(result.selectedProjectRoot)) {
+    state.disambiguatedRoot = result.selectedProjectRoot;
+    state.refreshAt = 0;
+  }
+  if (['working', 'recent-commit'].includes(result.reviewMode)) {
+    state.reviewMode = result.reviewMode;
+    state.selected = null;
+    state.refreshAt = 0;
+  }
+  if (result.selectedTurnKey) state.selected = result.selectedTurnKey === review?.latestTurnKey ? null : result.selectedTurnKey;
+  if (!state.mounted) {
     console.log('VibeCraft card mounted');
     state.mounted = true;
   }
-  if (result?.action) void updater.handle(result.action);
+  if (result.action) void updater.handle(result.action);
+  if (result.cancelReview) cancelCodexAudit(state);
   if (state.workspace?.busy) return;
-  if (result?.clearWorkspaceReview) state.workspace = null;
-  if (root && result?.reviewRequest) void runCodexAuditIntoState(state, root, result.reviewRequest);
+  if (result.clearWorkspaceReview) state.workspace = null;
+  if (state.auditHistory[result.selectHistoryIndex]) {
+    const picked = state.auditHistory[result.selectHistoryIndex];
+    state.workspace = { ...picked, status: 'done', busy: false, error: '', message: picked.report, checkedAt: 0 };
+  }
+  if (root && result.reviewRequest) void runCodexAuditIntoState(state, root, result.reviewRequest);
 }
 
 function pipeTransport() {
@@ -146,6 +196,7 @@ let lastError;
 let pageCount;
 while (transport.running()) {
   try {
+    reloadProjects();
     const targetInfos = await transport.pages();
     const pages = targetInfos.filter(t => t.type === 'page' && t.url.startsWith('app://-/index.html'));
     if (pages.length !== pageCount) {
@@ -154,7 +205,7 @@ while (transport.running()) {
     }
     for (const page of pages) {
       try {
-        await update(page.title, await transport.connect(page.targetId));
+        await update(page.title, await transport.connect(page.targetId), page.targetId);
       } catch (error) {
         console.error('Codex 窗口更新失败', page.targetId, error.message);
       }

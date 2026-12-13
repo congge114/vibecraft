@@ -19,24 +19,42 @@ function resolveAgyBinary() {
   return 'agy';
 }
 
-function parseResultLine(line) {
-  const trimmed = line.trim();
-  if (!trimmed || !trimmed.startsWith('{')) return null;
-  try {
-    const parsed = JSON.parse(trimmed);
-    return parsed && typeof parsed === 'object' && parsed.result ? parsed.result : null;
-  } catch {
-    return null;
-  }
+function parseEvent(line) {
+  try { return JSON.parse(line); } catch { return null; }
 }
 
-function extractStreamResult(stdout) {
-  const lines = String(stdout || '').split(/\r?\n/);
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const result = parseResultLine(lines[i]);
-    if (result) return result;
+function eventStage(event) {
+  if (!event || typeof event !== 'object' || event.result) return '';
+  const tool = event.tool_call ?? event.tool_use ?? event.tool ?? event.action
+    ?? (event.content_block?.type === 'tool_use' ? event.content_block : null);
+  const name = typeof tool === 'string' ? tool : tool?.display_name || tool?.name || event.display_name
+    || event.tool_name || (/tool|action/i.test(event.type) ? event.name : '');
+  const step = event.step ?? event.phase ?? event.status;
+  const label = name || (typeof step === 'string' ? step : step?.display_name || step?.name || step?.status);
+  if (typeof label !== 'string' || !label.trim()) return '';
+  if (/read|view[_ -]?file|cat_file|读取|查看文件/i.test(label)) return '正在读取源码';
+  if (/search|grep|find|analy[sz]|thinking|reasoning|搜索|检索|分析/i.test(label)) return '正在分析代码';
+  if (/report|summari[sz]|finaliz|compos|writing_response|整理报告|总结/i.test(label)) return '正在整理报告';
+  return name ? '正在执行 ' + name.trim() : '';
+}
+
+export function parseStreamStage(line) {
+  return eventStage(parseEvent(line));
+}
+
+function streamReader(onStage) {
+  let previous = '';
+  let result = null;
+  function accept(line) {
+    const event = parseEvent(line);
+    if (event?.result) result = event.result;
+    const stage = eventStage(event);
+    if (stage && stage !== previous) {
+      previous = stage;
+      onStage?.(stage);
+    }
   }
-  return null;
+  return { accept, result: () => result };
 }
 
 function terminateChild(child) {
@@ -45,12 +63,11 @@ function terminateChild(child) {
   killer.unref?.();
 }
 
-function drainStreamLines(buffer, onResult) {
+function drainStreamLines(buffer, accept) {
   let rest = buffer;
   let newline = rest.indexOf('\n');
   while (newline !== -1) {
-    const result = parseResultLine(rest.slice(0, newline));
-    if (result) onResult(result);
+    accept(rest.slice(0, newline));
     rest = rest.slice(newline + 1);
     newline = rest.indexOf('\n');
   }
@@ -60,7 +77,7 @@ function drainStreamLines(buffer, onResult) {
   return rest;
 }
 
-function runAgyStreaming(args, cwd, timeoutMs = AGY_TIMEOUT_MS, signal) {
+function runAgyStreaming(args, cwd, timeoutMs = AGY_TIMEOUT_MS, { signal, onStage } = {}) {
   return new Promise((resolvePromise, reject) => {
     const bin = resolveAgyBinary();
     const child = spawn(bin, args, {
@@ -70,7 +87,7 @@ function runAgyStreaming(args, cwd, timeoutMs = AGY_TIMEOUT_MS, signal) {
       shell: process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(bin),
     });
     let buffer = '';
-    let latestResult = null;
+    const reader = streamReader(onStage);
     let stderrTail = '';
     let timedOut = false;
     let aborted = false;
@@ -83,7 +100,7 @@ function runAgyStreaming(args, cwd, timeoutMs = AGY_TIMEOUT_MS, signal) {
 
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
-      buffer = drainStreamLines(buffer + chunk, (res) => { latestResult = res; });
+      buffer = drainStreamLines(buffer + chunk, reader.accept);
     });
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk) => {
@@ -92,12 +109,11 @@ function runAgyStreaming(args, cwd, timeoutMs = AGY_TIMEOUT_MS, signal) {
     child.once('error', (error) => { cleanup(); reject(error); });
     child.once('close', (code) => {
       cleanup();
-      const tailResult = buffer.trim() ? parseResultLine(buffer) : null;
-      if (tailResult) latestResult = tailResult;
+      if (buffer.trim() && !aborted) reader.accept(buffer);
       if (aborted) return reject(Object.assign(new Error('工作区审查已取消。'), { code: 'ABORT_ERR', stderr: stderrTail }));
       if (timedOut) return reject(Object.assign(new Error('审查超时（超过 10 分钟），请缩小审查范围后重试。'), { code: 'ETIMEDOUT', stderr: stderrTail }));
       if (code !== 0) return reject(Object.assign(new Error(`agy exited with code ${code}`), { code, stderr: stderrTail }));
-      resolvePromise(latestResult);
+      resolvePromise(reader.result());
     });
   });
 }
@@ -114,17 +130,19 @@ function formatReviewResult(result) {
   return 'AGY 未返回完整的审查结果，请重试。';
 }
 
-export async function reviewWorkspace(root, request, command, { signal } = {}) {
+export async function reviewWorkspace(root, request, command, { signal, onStage } = {}) {
   const { cwd, task } = await describeWorkspaceReview(root, request);
   const prompt = '只读分析当前项目，不修改文件，不要生成实施计划，无需调用 MCP 或终端命令，直接在最终聊天回复中写出完整中文报告。用中文简洁回答，分为「### 结论」「### 关键问题」「### 修复建议」，用短列表呈现，引用实际文件:行号。' + task;
   const args = ['--mode', 'plan', '--output-format', 'stream-json', '--print-timeout', '600s', '--print', prompt];
   try {
     let result;
     if (typeof command === 'function') {
-      const { stdout } = await command('agy', args, { cwd, timeout: AGY_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 });
-      result = extractStreamResult(stdout);
+      const { stdout } = await command('agy', args, { cwd, signal, timeout: AGY_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 });
+      const reader = streamReader(onStage);
+      for (const line of String(stdout || '').split(/\r?\n/)) reader.accept(line);
+      result = reader.result();
     } else {
-      result = await runAgyStreaming(args, cwd, AGY_TIMEOUT_MS, signal);
+      result = await runAgyStreaming(args, cwd, AGY_TIMEOUT_MS, { signal, onStage });
     }
     return formatReviewResult(result);
   } catch (error) {

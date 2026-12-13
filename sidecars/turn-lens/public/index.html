@@ -37,6 +37,20 @@
 
     <main id="main" class="main">
       <p id="sync-status" class="inline-status" role="status" hidden></p>
+      <div id="codex-project-bar" hidden>
+        <select id="codex-project" class="text-input" aria-label="选择项目"></select>
+        <button id="codex-custom" type="button" class="link-action">自定义路径</button>
+        <form id="codex-path-form" hidden>
+          <input id="codex-path" class="text-input" placeholder="项目绝对路径" aria-label="项目绝对路径" required>
+          <button class="btn-secondary">加载</button>
+        </form>
+        <button id="codex-working" type="button" class="link-action">未提交改动</button>
+        <button id="codex-recent" type="button" class="link-action">最近提交</button>
+      </div>
+      <div id="newer-turns-banner" hidden>
+        <span></span> <button id="return-latest" type="button" class="link-action">回到最新</button>
+      </div>
+      <button id="view-recent" type="button" class="btn-secondary" hidden></button>
       <section id="workspace-audit" class="summary-block" aria-labelledby="workspace-audit-title" hidden>
         <h2 id="workspace-audit-title" class="block-title">代码审查</h2>
         <form id="workspace-audit-form" class="audit-form">
@@ -50,9 +64,15 @@
           <button id="workspace-audit-submit" class="btn-primary" type="submit">审查整个项目</button>
         </form>
         <p id="workspace-audit-status" class="inline-status" role="status" hidden></p>
+        <button id="workspace-audit-cancel" type="button" class="link-action" hidden>取消审查</button>
+        <select id="workspace-audit-history" aria-label="最近审查结果" class="text-input" hidden></select>
+        <div id="workspace-audit-stale" hidden>
+          <span></span> <button id="workspace-audit-rerun-stale" type="button" class="link-action">重新审查</button>
+        </div>
         <div id="workspace-audit-report" class="audit-report" aria-label="审查报告" hidden></div>
         <div id="workspace-audit-actions" class="finding-actions" hidden>
           <button id="workspace-audit-copy" class="link-action" type="button">复制结果</button>
+          <button id="workspace-audit-fix-prompt" class="link-action" type="button">复制为待核实修复指令</button>
           <button id="workspace-audit-retry" class="link-action" type="button" hidden>重试</button>
           <button id="workspace-audit-clear" class="link-action" type="button">清空</button>
         </div>
