@@ -1,6 +1,6 @@
 import { buildAuditFixPrompt } from '../lib/workspace-review-task.mjs';
 import { groupFindingsByRule } from '../lib/finding-groups.mjs';
-export const RENDERER_VERSION = '0.5.1-r1';
+export const RENDERER_VERSION = '0.5.2-r1';
 import { appendInline, renderMarkdown } from '../lib/safe-markdown.mjs';
 
 // Runs in the desktop renderer. Keep the payload as plain text in the DOM.

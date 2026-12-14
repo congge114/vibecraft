@@ -1,6 +1,10 @@
 # Run in Windows PowerShell. Use a separate profile and only a loopback listener.
 $ErrorActionPreference = 'Stop'
 $base = Join-Path $env:LOCALAPPDATA 'VibeCraft'
+if (Test-Path -LiteralPath $base) {
+    Set-Location -LiteralPath $base
+    [Environment]::CurrentDirectory = $base
+}
 $profileDir = Join-Path $base 'CodexProfile'
 $portFile = Join-Path $profileDir 'DevToolsActivePort'
 . (Join-Path $PSScriptRoot 'codex-paths.ps1')

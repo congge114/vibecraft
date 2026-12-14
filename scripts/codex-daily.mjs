@@ -33,7 +33,7 @@ function reloadProjects() {
 }
 
 async function refresh(state, threadId, candidates) {
-  const session = await identifySession(threadId, state.lookup).catch(() => null);
+  const session = await identifySession(threadId, state.lookup);
   let timeline;
   if (session) timeline = await sessionTimeline(session, state.tracker, join(home, 'history'));
   if (!timeline?.workspaceRoot && candidates.length > 1 && !candidates.includes(state.disambiguatedRoot)) {
@@ -41,25 +41,20 @@ async function refresh(state, threadId, candidates) {
   }
   const root = timeline?.workspaceRoot || (candidates.length === 1 ? candidates[0] : state.disambiguatedRoot);
   if (!root) return { turns: [] };
-  if (root !== state.timeline?.workspaceRoot) {
-    state.reviewMode = 'working';
-    state.commitTimeline = null;
-    state.baseline = null;
-    state.baselineTimeline = null;
-  }
-  if (state.reviewMode === 'since-baseline' && state.baseline?.root === root) {
+  const mode = root === state.timeline?.workspaceRoot ? state.reviewMode : 'working';
+  if (mode === 'since-baseline' && state.baseline?.root === root) {
     const diff = await loadBaselineDiffReview(state.baseline, state.baselineTimeline?.etag);
     if (!diff.unchanged) state.baselineTimeline = diff;
     return state.baselineTimeline;
   }
-  if (timeline && state.reviewMode === 'working') {
+  if (timeline && mode === 'working') {
     if (!timeline.latestCommit) {
       const git = await loadCodexWorkspaceReview(root, '', { mode: 'working' }).catch(() => null);
       if (git) Object.assign(timeline, { latestCommit: git.latestCommit, isGitRepo: git.isGitRepo });
     }
     return timeline;
   }
-  if (state.reviewMode === 'recent-commit') {
+  if (mode === 'recent-commit') {
     const commit = await loadCodexWorkspaceReview(root, state.commitTimeline?.etag, { mode: 'recent-commit' });
     if (!commit.unchanged) state.commitTimeline = commit;
     return { ...state.commitTimeline, context: timeline?.context || '已登记项目 · ' + basename(root) };
@@ -82,23 +77,30 @@ async function update(title, evaluate, targetId) {
   if (!state.muted && Date.now() >= state.refreshAt) {
     if (!candidates.includes(state.disambiguatedRoot)) state.disambiguatedRoot = null;
     state.refreshAt = Date.now() + 6000;
-    let next;
-    try { next = await refresh(state, threadId, candidates); }
-    catch { next = { turns: [], emptyMessage: '无法读取当前目录的改动，请检查目录权限和 Git 安装。' }; }
-    if (next.workspaceRoot !== state.timeline?.workspaceRoot) {
-      state.ignoredByTurn.clear();
-      state.baseline = state.baselineTimeline = null;
-      state.reviewMode = 'working';
-      cancelCodexAudit(state);
-      state.selected = null;
-      state.workspace = null;
-      state.auditHistory = [];
+    try {
+      const next = await refresh(state, threadId, candidates);
+      if (next.workspaceRoot !== state.timeline?.workspaceRoot) {
+        state.ignoredByTurn.clear();
+        state.baseline = state.baselineTimeline = state.commitTimeline = null;
+        state.reviewMode = 'working';
+        cancelCodexAudit(state);
+        state.selected = null;
+        state.workspace = null;
+        state.auditHistory = [];
+      }
+      state.timeline = next;
+      state.readError = '';
+    } catch {
+      if (state.timeline?.workspaceRoot) {
+        state.readError = '暂时无法读取当前目录改动，已保留上次结果，稍后自动重试。';
+      } else {
+        state.timeline = { turns: [], emptyMessage: '无法读取当前目录的改动，请检查目录权限和 Git 安装。' };
+      }
     }
-    state.timeline = next;
   }
   const { workspaceRoot: root, emptyMessage, duplicateProjects, latestCommit } = state.timeline;
   if (!state.muted) await refreshAuditStaleness(root, state.workspace);
-  const options = { codex: true, project: threadId ? '' : project, threadId, context: state.timeline.context,
+  const options = { codex: true, project: threadId ? '' : project, threadId, context: state.readError || state.timeline.context,
     isGitRepo: state.timeline.isGitRepo !== false, hasBaseline: Boolean(state.baseline && state.baseline.root === root),
     baselineMeta: state.baselineTimeline?.baselineMeta || (state.baseline && { capturedAt: state.baseline.capturedAt }),
     emptyMessage, workspaceRoot: root, canAudit: Boolean(root), duplicateProjects, registerCommand: !root ? registerCommand : undefined,

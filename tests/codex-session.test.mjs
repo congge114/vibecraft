@@ -282,3 +282,42 @@ test('adjacent commits in one turn report the net diff from the first parent', a
   assert.equal(turn.totalRemoved, 0);
   assert.match(turn.files[0].diffPreview, /\+first\n\+new/);
 });
+
+test('a same-turn commit replaces the patch diff for an edited file', async t => {
+  const { cwd, load } = await fixture(t);
+  const git = initAuditRepo(cwd);
+  const path = join(cwd, 'main.js');
+  const before = ['const old = true;', 'export default old;'];
+  const after = ['const input = readInput();', 'const normalized = input.trim();', 'const fields = normalized.split(",");',
+    'const count = fields.length;', 'const report = { count, fields };', 'export default report;'];
+  await writeFile(path, before.join('\n') + '\n');
+  git('add', 'main.js');
+  git('commit', '-qm', 'initial');
+  await writeFile(path, after.join('\n') + '\n');
+  const patch = { type: 'patch_apply_end', turn_id: 'one', success: true, changes: {
+    'main.js': { type: 'update', unified_diff: ['@@ -1,2 +1,6 @@ recorded edit', ...before.map(line => '-' + line),
+      ...after.map(line => '+' + line)].join('\n') },
+  } };
+  git('add', 'main.js');
+  const commit = { type: 'exec_command_end', turn_id: 'one', exit_code: 0, command: 'git commit',
+    aggregated_output: git('commit', '-m', 'replace old implementation') };
+  const turn = (await sessionTimeline(await load(patch, commit), {})).turns[0];
+  assert.deepEqual([turn.totalAdded, turn.totalRemoved], [6, 2]);
+  assert.equal(turn.staticAnalysis.findings.filter(finding => finding.ruleId === 'dup-block').length, 0);
+});
+
+test('a clean CRLF checkout reports a one-line edit against its LF baseline blob', async t => {
+  const { cwd } = await fixture(t);
+  const git = initAuditRepo(cwd);
+  git('config', 'core.autocrlf', 'true');
+  const path = join(cwd, 'main.js');
+  await writeFile(path, 'const first = 1;\r\nconst middle = 2;\r\nconst last = 3;\r\n');
+  git('add', 'main.js');
+  git('commit', '-qm', 'initial');
+  const baseline = await captureWorkspaceBaseline(cwd);
+  assert.equal(baseline.dirtyFiles.size, 0);
+  await writeFile(path, 'const first = 1;\r\nconst middle = 42;\r\nconst last = 3;\r\n');
+  const [turn] = (await loadBaselineDiffReview(baseline)).turns;
+  assert.deepEqual([turn.totalAdded, turn.totalRemoved], [1, 1]);
+  assert.match(turn.files[0].diffPreview, /-const middle = 2;\n\+const middle = 42;/);
+});

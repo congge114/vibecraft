@@ -10,7 +10,7 @@ import { recordHookEdit } from '../lib/review-store.mjs';
 import { startStandaloneServer } from '../sidecars/turn-lens/main.mjs';
 import { buildOverviewPayload, toPlainSummary, startAuditFingerprint, refreshAuditStaleness } from '../scripts/overview.mjs';
 import { buildOverviewExpression, renderOverviewCard, syncOverview, RENDERER_VERSION } from '../scripts/overview-card.js';
-import { checkOverviewUpdate, installOverviewUpdate } from '../scripts/overview-updates.mjs';
+import { checkOverviewUpdate, installOverviewUpdate, windowsAgyBatchInvocation } from '../scripts/overview-updates.mjs';
 import { reviewWorkspace } from '../scripts/overview-review.mjs';
 
 test('Overview builds a bounded, structured payload for the selected edited turn', () => {
@@ -151,6 +151,22 @@ test('Overview selects stable updates and only installs the checked tag and vers
     }
   } finally {
     rmSync(target, { recursive: true, force: true });
+  }
+});
+
+test('Overview update passes Windows batch paths through quoted environment variables', () => {
+  const bin = 'C:\\Program Files\\Agy & Tools\\agy.cmd';
+  const stage = 'C:\\Temp\\update & (draft) %PATH% !test!';
+  for (const action of ['validate', 'install']) {
+    const args = ['plugin', action, stage, ...(action === 'validate' ? ['--strict'] : [])];
+    const [command, actualArgs, options] = windowsAgyBatchInvocation(bin, args, { timeout: 123 });
+    assert.equal(command, process.env.ComSpec || 'cmd.exe');
+    assert.deepEqual(actualArgs.slice(0, 4), ['/d', '/v:off', '/s', '/c']);
+    const strict = action === 'validate' ? ' --strict' : '';
+    assert.equal(actualArgs[4], `""%VIBECRAFT_AGY_BIN%" plugin ${action} "%VIBECRAFT_AGY_STAGE%"${strict}"`);
+    assert.deepEqual([options.shell, options.windowsVerbatimArguments, options.timeout], [false, true, 123]);
+    assert.equal(options.env.VIBECRAFT_AGY_BIN, bin);
+    assert.equal(options.env.VIBECRAFT_AGY_STAGE, stage);
   }
 });
 
@@ -453,6 +469,103 @@ test('Turn Lens standalone server serves UI assets, settings, timeline, and BYOK
     await new Promise((r) => server.close(r));
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('manual BYOK review rejects a stale turn and accepts a concurrent review of the new edit', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vibecraft-stale-review-'));
+  const env = { ANTIGRAVITY_APP_DATA_DIR: dir, VIBECRAFT_DATA_DIR: join(dir, 'data') };
+  const conversationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  let beginFirst, releaseFirst, server;
+  const firstStarted = new Promise(resolve => { beginFirst = resolve; });
+  const firstReply = new Promise(resolve => { releaseFirst = resolve; });
+  let requests = 0;
+  const fetchImpl = async () => {
+    if (++requests === 1) {
+      beginFirst();
+      await firstReply;
+    }
+    return { ok: true, json: async () => ({ choices: [{ message: { content: '{"headline":"Review"}' } }] }) };
+  };
+  try {
+    server = await startStandaloneServer({ port: 0, env, fetchImpl });
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const post = (path, body) => fetch(base + path, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(5000),
+    });
+    const settings = await post('/api/settings/update', {
+      reviewMode: 'manual', aiProvider: 'openai', aiBaseUrl: 'http://127.0.0.1:11434/v1',
+      aiModel: 'test-model', aiApiKey: 'test-key', syncArtifactCard: false,
+    });
+    assert.equal((await settings.json()).settings.byokReady, true);
+    const record = (target, replacement) => recordHookEdit({ env, conversationId, cwd: dir,
+      toolCall: { name: 'edit_file', args: { Path: join(dir, 'sample.js'), Target: target, Replacement: replacement } } });
+    record('old()', 'newer()');
+    const timeline = await (await fetch(base + '/api/timeline?' + new URLSearchParams({ conversationId }))).json();
+    const { turnKey } = timeline.turns[0];
+    const review = () => post('/api/review', { conversationId, turnKey });
+    const stale = review();
+    stale.catch(() => {});
+    await Promise.race([firstStarted, stale.then(response => assert.fail(`Review completed before BYOK fetch: ${response.status}`))]);
+    record('newer()', 'newest()');
+    const current = await review();
+    assert.equal(current.status, 200, await current.text());
+    assert.equal(requests, 2);
+    releaseFirst();
+    const rejected = await stale;
+    assert.equal(rejected.status, 409);
+    assert.equal((await rejected.json()).code, 'STALE_TURN');
+  } finally {
+    releaseFirst();
+    if (server) await new Promise(resolve => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Codex Daily keeps the workspace and active audit after a transient refresh failure', async () => {
+  const source = readFileSync(new URL('../scripts/codex-daily.mjs', import.meta.url), 'utf8');
+  const updateSource = source.slice(source.indexOf('async function refresh('), source.indexOf('function pipeTransport('));
+  const previous = {
+    timeline: { workspaceRoot: '/first', context: 'previous', turns: [] },
+    baseline: { root: '/first' }, ignoredByTurn: new Map([['one', ['ignored']]]),
+    workspace: { busy: true }, auditHistory: [{ report: 'saved' }], lookup: {}, refreshAt: 0, reviewMode: 'since-baseline',
+  };
+  const state = { ...previous };
+  const roots = new Map([['project', ['/second']]]);
+  let readFails = true;
+  let canceled = 0;
+  let options;
+  const deps = {
+    roots, states: new Map([['thread', state]]), codexContextExpression: '', cdpCache: {}, registerCommand: '',
+    identifySession: async () => null,
+    basename: path => path.slice(1),
+    loadCodexWorkspaceReview: async root => {
+      if (readFails) throw new Error('temporary read failure');
+      return { workspaceRoot: root, turns: [] };
+    },
+    refreshAuditStaleness: async () => {},
+    auditView: audit => audit,
+    updater: { snapshot: () => ({}) },
+    buildOverviewPayload: () => null,
+    loadProjectIgnores: () => [],
+    cancelCodexAudit: () => { canceled++; },
+    syncOverview: async (_evaluate, _cache, _target, _title, _review, value) => { options = value; },
+  };
+  const update = new Function(...Object.keys(deps), updateSource + '\nreturn update;')(...Object.values(deps));
+  const evaluate = async () => ({ project: 'project', threadId: 'thread' });
+  await update('', evaluate, '');
+  for (const key of ['timeline', 'baseline', 'ignoredByTurn', 'workspace', 'auditHistory']) assert.equal(state[key], previous[key]);
+  assert.deepEqual([...state.ignoredByTurn.keys()], ['one']);
+  assert.equal(canceled, 0);
+  assert.match(options.context, /暂时无法读取.*已保留上次结果/);
+  readFails = false;
+  state.refreshAt = 0;
+  await update('', evaluate, '');
+  assert.equal(state.readError, '');
+  assert.equal(options.workspaceRoot, '/second');
+  assert.equal(state.baseline, null);
+  assert.equal(state.workspace, null);
+  assert.equal(canceled, 1);
 });
 
 test('Codex project detection and mounting follow the visible thread, even if the first panel is cached', async () => {

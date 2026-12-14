@@ -337,7 +337,7 @@ async function handle({ method, params = {} }) {
       return {
         protocolVersion: protocolVersions.has(params.protocolVersion) ? params.protocolVersion : '2025-11-25',
         capabilities: { tools: {}, resources: {} },
-        serverInfo: { name: 'vibecraft-turn-lens', version: '0.5.1' },
+        serverInfo: { name: 'vibecraft-turn-lens', version: '0.5.2' },
       };
     case 'ping': return {};
     case 'tools/list': return { tools: codex ? codexTools : tools };

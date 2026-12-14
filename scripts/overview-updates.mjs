@@ -4,11 +4,31 @@ import { cp, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm } from 'node:f
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { resolveAgyBinary } from './overview-review.mjs';
 
 const run = promisify(execFile);
 const repository = 'https://github.com/congge114/vibecraft.git';
 const tagPattern = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const installedRoot = resolve(process.env.VIBECRAFT_INSTALL_DIR || join(homedir(), '.gemini', 'config', 'plugins', 'vibecraft'));
+
+export function windowsAgyBatchInvocation(bin, args, opts) {
+  const [, action, stage] = args;
+  const stageArgument = '"%VIBECRAFT_AGY_STAGE%"';
+  const pluginArgs = action === 'validate' ? `validate ${stageArgument} --strict` : `install ${stageArgument}`;
+  return [process.env.ComSpec || 'cmd.exe',
+    ['/d', '/v:off', '/s', '/c', `""%VIBECRAFT_AGY_BIN%" plugin ${pluginArgs}"`],
+    { ...opts, shell: false, windowsVerbatimArguments: true,
+      env: { ...process.env, VIBECRAFT_AGY_BIN: bin, VIBECRAFT_AGY_STAGE: stage } }];
+}
+
+function runAgy(command, args, opts) {
+  if (command === run && process.platform === 'win32') {
+    const bin = resolveAgyBinary();
+    if (/\.(?:cmd|bat)$/i.test(bin)) return command(...windowsAgyBatchInvocation(bin, args, opts));
+    return command(bin, args, opts);
+  }
+  return command('agy', args, opts);
+}
 
 function compareVersions(left, right) {
   const a = left.match(tagPattern).slice(1).map(BigInt);
@@ -97,7 +117,12 @@ async function copyCodexRuntime(stage, target, version) {
         required.add(resolve(dirname(path), match[1]));
       }
     }
-    if (existing) await rename(target, backup);
+    if (existing) {
+      if (process.platform === 'win32' && isPathInside(target, process.cwd(), { allowEqual: true })) {
+        process.chdir(dirname(target));
+      }
+      await rename(target, backup);
+    }
     try {
       await rename(next, target);
     } catch (error) {
@@ -138,8 +163,8 @@ export async function installOverviewUpdate(release, { command = run, target = i
       if (await installedVersion(target) !== version) throw new Error('更新后未检测到新版本，请检查目录权限。');
       return `已更新至 v${version.replace(/^v/, '')}。重启 Codex 总览后生效。`;
     }
-    await command('agy', ['plugin', 'validate', stage, '--strict'], { timeout: 15000 });
-    await command('agy', ['plugin', 'install', stage], { timeout: 45000 });
+    await runAgy(command, ['plugin', 'validate', stage, '--strict'], { timeout: 15000 });
+    await runAgy(command, ['plugin', 'install', stage], { timeout: 45000 });
     if (await installedVersion(target) !== version) throw new Error('安装后未检测到新版本，请在 Antigravity 中检查插件状态。');
     return `已安装 v${version.replace(/^v/, '')}。重启 Antigravity 后加载新版本。`;
   } finally {

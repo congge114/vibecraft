@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -860,6 +860,32 @@ test('stable rule fingerprints survive shifts, distinguish occurrences and hide 
   for (const key of ['ruleId', 'fingerprint', 'peerFile']) assert.equal(normalized[key], finding[key]);
 });
 
+test('full recheck sees a third repeated literal without scoring or displaying it', () => {
+  const repeated = (name, literal) => [`const ${name} = "${literal}";`, `send("${literal}");`, `return "${literal}";`].join('\n');
+  const alpha = repeated('alpha', 'first repeated value');
+  const beta = repeated('beta', 'second repeated value');
+  const gamma = repeated('gamma', 'third repeated value');
+  const file = { relPath: './main.js' };
+  const scan = sourceText => analyzeTurnCraft({ files: [{ ...file, sourceText }], fullFile: true });
+  const previous = { turnKey: 'first', turnIndex: 1, staticAnalysis: scan(gamma) };
+  const fingerprint = previous.staticAnalysis.findings.find(f => f.ruleId === 'dup-literal').fingerprint;
+  const sourceText = [alpha, beta, gamma].join('\n');
+  const analysis = scan(sourceText);
+  assert.equal(analysis.findings.filter(f => f.ruleId === 'dup-literal').length, 2);
+  assert.ok(!analysis.findings.some(f => f.fingerprint === fingerprint));
+  assert.ok(analysis.findingFingerprints.includes(fingerprint));
+  assert.equal(analysis.cohesionScore, scan([alpha, beta].join('\n')).cohesionScore);
+  const recheck = evaluateCrossTurnRecheck(previous, { files: [{ ...file, sourceText }] });
+  assert.equal(recheck.items[0].status, 'still-present');
+});
+
+test('repeated literal findings use snippet coordinates when file lines are unknown', () => {
+  const snippet = 'const a = "repeated value";\nsend("repeated value");\nreturn "repeated value";';
+  const result = analyzeTurnCraft({ files: [{ relPath: 'main.js', snippets: [snippet] }], recordedOnly: true });
+  const finding = result.findings.find(f => f.ruleId === 'dup-literal');
+  assert.match(finding.explanation, /（片段内第 1、2、3 行，文件行号未知）/);
+});
+
 test('serialized grouping ranks by highest severity and preserves first appearance', () => {
   const group = Function('return (' + groupFindingsByRule.toString() + ')')();
   const groups = group([{ ruleId: 'a', severity: 'low' }, { title: 'b', axis: 'x', severity: 'high' },
@@ -925,6 +951,31 @@ test('full recheck separates unchanged findings, absent findings and missing evi
   assert.match(inlineMd, /已忽略 2 条，不计为已解决/);
   assert.doesNotMatch(inlineMd, /未检测到明显的重复堆积或过度设计问题/);
   assert.match(markdown.renderArtifactMarkdown(turn), /上轮复查.*仍存在 1/);
+});
+
+test('concurrent project ignore writes preserve all entries and clean up their lock', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const root = join(dir, 'repo');
+  const dataDir = join(dir, 'data');
+  const options = { env: { VIBECRAFT_DATA_DIR: dataDir } };
+  mkdirSync(root);
+  const moduleUrl = new URL('../lib/ignore-store.mjs', import.meta.url).href;
+  const script = `
+    import { addProjectIgnore } from ${JSON.stringify(moduleUrl)};
+    const [root, dataDir, worker] = process.argv.slice(1);
+    for (let i = 0; i < 20; i++) {
+      addProjectIgnore(root, { fingerprint: worker + '-' + i, ruleId: 'sample', file: 'main.js' },
+        { env: { VIBECRAFT_DATA_DIR: dataDir } });
+    }
+  `;
+  const writes = await Promise.allSettled(Array.from({ length: 4 }, (_, worker) => new Promise((resolve, reject) => {
+    execFile(process.execPath, ['--input-type=module', '-e', script, root, dataDir, String(worker)],
+      { timeout: 10000 }, error => error ? reject(error) : resolve());
+  })));
+  for (const write of writes) assert.equal(write.status, 'fulfilled', write.reason?.message);
+  assert.equal(new Set(ignores.loadProjectIgnores(root, options).map(entry => entry.fingerprint)).size, 80);
+  assert.match(readdirSync(join(dataDir, 'ignores')).join(','), /^[a-f0-9]{40}\.json$/);
 });
 
 test('inline and artifact output honor turn and project ignores without rescoring', t => {

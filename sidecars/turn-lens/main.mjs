@@ -106,7 +106,7 @@ export function createTurnLensHandlers({
   getDefaultConversationId = () => env.ANTIGRAVITY_CONVERSATION_ID || '',
   fetchImpl = globalThis.fetch,
 } = {}) {
-  const version = env.VIBECRAFT_VERSION || '0.5.0';
+  const version = env.VIBECRAFT_VERSION || '0.5.2';
   const inflightReviews = new Map();
 
   const handlers = {
@@ -210,7 +210,7 @@ export function createTurnLensHandlers({
         ? data.expectedEditSignature
         : computeTurnEditSignature(turn);
 
-      const inflightKey = `${conversationId}:${turn.turnKey}`;
+      const inflightKey = `${conversationId}:${turn.turnKey}:${expectedEditSignature}`;
       if (inflightReviews.has(inflightKey)) {
         const review = await inflightReviews.get(inflightKey);
         return { turnKey: turn.turnKey, review };
@@ -224,7 +224,7 @@ export function createTurnLensHandlers({
           turnKey: turn.turnKey,
           review: generated,
           source: 'byok',
-          expectedEditSignature: isAuto ? expectedEditSignature : undefined,
+          expectedEditSignature,
           env,
         });
         if (settings.syncArtifactCard) {

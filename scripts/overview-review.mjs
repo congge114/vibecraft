@@ -7,7 +7,7 @@ const AGY_TIMEOUT_MS = 610000;
 const STDERR_TAIL_LIMIT = 4096;
 const MAX_BUFFER_BYTES = 4 * 1024 * 1024;
 
-function resolveAgyBinary() {
+export function resolveAgyBinary() {
   if (process.platform !== 'win32') return 'agy';
   const dirs = String(process.env.PATH || '').split(delimiter).filter(Boolean);
   for (const candidate of ['agy.exe', 'agy.cmd', 'agy.bat']) {

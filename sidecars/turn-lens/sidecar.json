@@ -4,7 +4,7 @@
     "main.mjs"
   ],
   "env": {
-    "VIBECRAFT_VERSION": "0.5.1"
+    "VIBECRAFT_VERSION": "0.5.2"
   },
   "restart_policy": "always",
   "display_name": "VibeCraft",
