@@ -1,6 +1,6 @@
 import { buildAuditFixPrompt } from '../lib/workspace-review-task.mjs';
 import { groupFindingsByRule } from '../lib/finding-groups.mjs';
-export const RENDERER_VERSION = '0.5.0-r1';
+export const RENDERER_VERSION = '0.5.1-r1';
 import { appendInline, renderMarkdown } from '../lib/safe-markdown.mjs';
 
 // Runs in the desktop renderer. Keep the payload as plain text in the DOM.
@@ -432,7 +432,7 @@ function renderDisclosure(label, key, content, expanded, defaultOpen = false) {
   return details;
 }
 
-function renderFindingCard(finding, review, card) {
+function renderFindingCard(finding, review, card, titleOnly) {
   const entry = element('article', null, 'finding stack');
   const tone = { high: 'refactor', medium: 'watch', low: 'good' }[finding.severity] || 'watch';
   entry.style.setProperty('--severity', `var(--${tone})`);
@@ -460,8 +460,8 @@ function renderFindingCard(finding, review, card) {
   };
   const once = trustedButton('本次忽略', () => ignore('turn'));
   once.disabled = !key;
-  actions.append(once);
-  if (review.canProjectIgnore && ruleId && fingerprint && file) actions.append(trustedButton('项目忽略', () => ignore('project')));
+  if (!titleOnly) actions.append(once);
+  if (!titleOnly && review.canProjectIgnore && ruleId && fingerprint && file) actions.append(trustedButton('项目忽略', () => ignore('project')));
   entry.append(actions);
   return entry;
 }
@@ -598,7 +598,7 @@ function renderSummaryBody(turnBody, review, expanded, update, card) {
     }
     section.append(titleRow);
     for (const group of groupFindingsByRule(review.findings)) {
-      const cards = group.items.map(item => renderFindingCard(item, review, card));
+      const cards = group.items.map(item => renderFindingCard(item, review, card, update?.titleOnly));
       if (group.count === 1) section.append(cards[0]);
       else {
         const body = element('div', null, 'stack');
@@ -650,7 +650,7 @@ function updateSummarySlot(card, summarySlot, conversationId, review, update, sa
   const turnBody = turnHeader.nextElementSibling;
   syncTurnHeader(turnHeader, conversationId, review, update, selectedTurnKey);
 
-  const summarySig = JSON.stringify([conversationId, review, update?.canAudit, update?.context, update?.emptyMessage, update?.latestCommit, update?.hasBaseline, update?.baselineMeta, update?.isGitRepo, update?.reviewMode, update?.duplicateProjects, update?.registerCommand]);
+  const summarySig = JSON.stringify([conversationId, review, update?.canAudit, update?.titleOnly, update?.context, update?.emptyMessage, update?.latestCommit, update?.hasBaseline, update?.baselineMeta, update?.isGitRepo, update?.reviewMode, update?.duplicateProjects, update?.registerCommand]);
   if (card.dataset.summarySignature === summarySig) return;
   const expanded = new Map();
   if (sameConversation && turnBody.dataset.turnKey === review?.turnKey) {
@@ -669,7 +669,7 @@ function updateSummarySlot(card, summarySlot, conversationId, review, update, sa
     }));
     turnBody.append(banner);
   }
-  if (update?.codex && update.canAudit && update.isGitRepo !== false) {
+  if (update?.codex && update.canAudit && !update.titleOnly && update.isGitRepo !== false) {
     const modes = element('div', null, 'row');
     if (!update.latestCommit && update.reviewMode === 'since-baseline') {
       modes.append(trustedButton('未提交改动', () => { card.reviewMode = 'working'; }));

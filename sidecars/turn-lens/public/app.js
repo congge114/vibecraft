@@ -408,8 +408,8 @@
       const { id, fingerprint, ruleId, file, lines, title } = item;
       const key = fingerprint || (id != null ? String(id) : '');
       const base = { turnKey: turn.turnKey, op: 'ignore' };
-      if (key) actions.push(ignoreButton('本次忽略', { ...base, scope: 'turn', entry: { fingerprint: key, ruleId, file, lines, title } }));
-      if (state.workspaceRoot && fingerprint && file && ruleId) actions.push(ignoreButton('项目忽略', { ...base, scope: 'project', entry: { fingerprint, ruleId, file, lines, title } }));
+      if (!mcp?.fixedWorkspace && key) actions.push(ignoreButton('本次忽略', { ...base, scope: 'turn', entry: { fingerprint: key, ruleId, file, lines, title } }));
+      if (!mcp?.fixedWorkspace && state.workspaceRoot && fingerprint && file && ruleId) actions.push(ignoreButton('项目忽略', { ...base, scope: 'project', entry: { fingerprint, ruleId, file, lines, title } }));
       return el('article', { className: `finding-item sev-${sev}` }, [
           el('div', { className: 'finding-top' }, [
             el('span', { className: 'finding-title', text: item.title || '代码结构建议' }),
@@ -592,7 +592,7 @@
       $('sync-status').hidden = true;
       els.liveDot.setAttribute('aria-label', '已连接');
       if (mcp?.codex) {
-        if (!data.unchanged) renderProject(data);
+        if (!data.unchanged && !mcp.fixedWorkspace) renderProject(data);
         syncAudit?.(data.auditHistory);
       }
       if (data.unchanged) return true;
@@ -868,11 +868,12 @@
       history.selectedIndex = entries.findIndex(item => item.id === current?.id);
     }
     syncAudit = items => {
+      if (mcp.fixedWorkspace) sync();
       if (controller) return;
       if (items) setHistory(items);
       if (!current && !cleared && entries.length) display(entries[0]);
       const selected = current;
-      if (selected?.status === 'done') {
+      if (selected?.status === 'done' && mcp.getAudit) {
         void mcp.getAudit(selected.id).then(job => {
           if (selected === current && !controller && job?.staleStatus !== selected.staleStatus)
             display(job || { ...selected, staleStatus: 'unknown' });
@@ -945,7 +946,7 @@
         setHistory(job.history);
         display(job);
       } catch (error) {
-        if (controller === task) display({ ...request, status: 'error', error: error.message });
+        if (controller === task) display(task.signal.aborted ? { ...request, status: 'cancelled' } : { ...request, status: 'error', error: error.message });
       } finally {
         if (controller === task) {
           controller = null;
@@ -978,7 +979,7 @@
       const description = els.emptyState.querySelector('.empty-desc');
       const emptyDescription = description.textContent.trim();
       if (mcp.codex) {
-        initProjects();
+        if (!mcp.fixedWorkspace) initProjects();
         initWorkspaceAudit();
         els.turnSelect.setAttribute('aria-label', '工作区改动');
         els.refreshBtn.setAttribute('aria-label', '刷新工作区改动');

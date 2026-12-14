@@ -926,3 +926,28 @@ test('full recheck separates unchanged findings, absent findings and missing evi
   assert.doesNotMatch(inlineMd, /未检测到明显的重复堆积或过度设计问题/);
   assert.match(markdown.renderArtifactMarkdown(turn), /上轮复查.*仍存在 1/);
 });
+
+test('inline and artifact output honor turn and project ignores without rescoring', t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const conversationId = '11111111-2222-3333-4444-555555555555';
+  const workspaceRoot = join(dir, 'workspace');
+  mkdirSync(workspaceRoot);
+  const context = { conversationId, workspaceRoot, artifactDirectoryPath: join(dir, 'brain', conversationId),
+    env: { ANTIGRAVITY_APP_DATA_DIR: dir, PLUGIN_DATA: join(dir, 'plugin_data', 'vibecraft') } };
+  mkdirSync(context.artifactDirectoryPath, { recursive: true });
+  const findings = ['hidden-turn', 'hidden-project', 'visible-item'].map(title => ({ title, fingerprint: title, file: 'main.js', ruleId: 'test' }));
+  const turn = { turnKey: 'one', turnIndex: 1, files: [{ path: 'main.js' }],
+    review: { updatedAt: 1, headline: 'OK', findings, craftVerdict: { cohesionScore: 72 } } };
+  ignores.updateTurnIgnore({ ...context, turnKey: 'one', op: 'ignore', entry: findings[0] });
+  ignores.addProjectIgnore(workspaceRoot, findings[1], context);
+  const inline = evaluateInlineCardInjection({ ...context, settings: { inlineSummaryCard: true },
+    timeline: { workspaceRoot, turns: [turn] } });
+  const artifact = markdown.syncTurnReviewArtifact({ ...context, turn });
+  for (const body of [inline.markdown, readFileSync(artifact.artifactPath, 'utf8')]) {
+    assert.match(body, /已忽略 2 条/);
+    assert.match(body, /72/);
+    assert.match(body, /visible-item/);
+    assert.doesNotMatch(body, /hidden-turn|hidden-project/);
+  }
+});

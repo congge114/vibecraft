@@ -1,7 +1,8 @@
+import { isPathInside } from '../lib/paths.mjs';
 import { execFile } from 'node:child_process';
-import { cp, lstat, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
 const run = promisify(execFile);
@@ -54,18 +55,65 @@ export async function checkOverviewUpdate({ command = run, target = installedRoo
   return { release: latest, message: `发现版本 ${latest.tag}。` };
 }
 
-async function copyCodexRuntime(stage, target) {
-  await mkdir(target, { recursive: true });
-  for (const rel of ['plugin.json', 'package.json', 'lib', 'scripts']) {
-    const src = join(stage, rel);
-    const dst = join(target, rel);
-    try {
-      await lstat(src);
-    } catch {
-      continue;
+async function copyCodexRuntime(stage, target, version) {
+  const parts = ['plugin.json', 'package.json', 'lib', 'scripts'];
+  await mkdir(dirname(target), { recursive: true });
+  const temp = await mkdtemp(join(dirname(target), '.vibecraft-runtime-'));
+  const next = join(temp, 'next'), backup = join(temp, 'previous');
+  let keepBackup = false;
+  try {
+    await mkdir(next);
+    const existing = await readdir(target).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    // Preserve files outside the four managed paths, including local settings.
+    for (const name of [...parts, ...(existing || []).filter(name => !parts.includes(name))]) {
+      const managed = parts.includes(name);
+      await cp(join(managed ? stage : target, name), join(next, name), {
+        recursive: true, verbatimSymlinks: true,
+        filter: async path => {
+          if (managed && (await lstat(path)).isSymbolicLink()) throw new Error('运行时不能包含软链接。');
+          return true;
+        },
+      });
     }
-    await rm(dst, { recursive: true, force: true });
-    await cp(src, dst, { recursive: true });
+    const pkg = JSON.parse(await readFile(join(next, 'package.json'), 'utf8'));
+    if (checkedVersion(pkg) !== version || await installedVersion(next) !== version) throw new Error('运行时版本不一致。');
+    // Check entry points and their static local imports without executing downloaded code.
+    const required = new Set(['scripts/codex-daily.mjs', 'scripts/codex-project.mjs', 'scripts/codex-overview.mjs',
+      'lib/codex-session.mjs', 'lib/codex-workspace-review.mjs', 'scripts/overview-card.js']
+      .map(name => join(next, name)));
+    if (process.platform === 'win32') {
+      required.add(join(next, 'scripts/codex-windows.ps1'));
+      required.add(join(next, 'scripts/codex-paths.ps1'));
+    }
+    for (const path of required) {
+      if (!isPathInside(next, path)) throw new Error('运行时引用了目录外的文件。');
+      const info = await lstat(path);
+      if (!info.isFile() || !info.size) throw new Error('运行时文件无效：' + path);
+      const text = await readFile(path, 'utf8');
+      for (const match of text.matchAll(/^(?:import|export)\s+(?:[^;'"]*?\s+from\s+)?['"](\.[^'"]+)['"]/gm)) {
+        required.add(resolve(dirname(path), match[1]));
+      }
+    }
+    if (existing) await rename(target, backup);
+    try {
+      await rename(next, target);
+    } catch (error) {
+      if (existing) {
+        keepBackup = true;
+        try {
+          await rename(backup, target);
+        } catch (rollback) {
+          throw new Error('更新回滚失败，原目录保留在 ' + backup, { cause: rollback });
+        }
+        keepBackup = false;
+      }
+      throw error;
+    }
+  } finally {
+    if (!keepBackup) await rm(temp, { recursive: true, force: true });
   }
 }
 
@@ -86,7 +134,7 @@ export async function installOverviewUpdate(release, { command = run, target = i
     const current = await installedVersion(target);
     if (current && compareVersions(version, current) <= 0) return '已是最新版本。';
     if (mode === 'codex-runtime') {
-      await copyCodexRuntime(stage, target);
+      await copyCodexRuntime(stage, target, version);
       if (await installedVersion(target) !== version) throw new Error('更新后未检测到新版本，请检查目录权限。');
       return `已更新至 v${version.replace(/^v/, '')}。重启 Codex 总览后生效。`;
     }

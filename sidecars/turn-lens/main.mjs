@@ -1,4 +1,5 @@
-import { applyIgnores, getTurnIgnores, loadProjectIgnores, updateTurnIgnore, addProjectIgnore, removeProjectIgnore } from '../../lib/ignore-store.mjs';
+import { buildAuditFixPrompt } from '../../lib/workspace-review-task.mjs';
+import { getTurnIgnores, loadProjectIgnores, updateTurnIgnore, addProjectIgnore, removeProjectIgnore } from '../../lib/ignore-store.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -7,8 +8,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { computeTurnEditSignature, isValidConversationId, PLUGIN_ROOT, uriToFsPath } from '../../lib/paths.mjs';
 import { createSettingsStore } from '../../lib/settings.mjs';
 import { loadConversationTimeline, saveTurnReview } from '../../lib/review-store.mjs';
-import { buildLocalFallbackReview, requestByokReview } from '../../lib/ai-reviewer.mjs';
-import { syncTurnReviewArtifact } from '../../lib/review-presenter.mjs';
+import { requestByokReview } from '../../lib/ai-reviewer.mjs';
+import { withReviewIgnores, syncTurnReviewArtifact } from '../../lib/review-presenter.mjs';
 
 const CSP = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'none'; child-src 'none'";
 
@@ -160,11 +161,8 @@ export function createTurnLensHandlers({
       }
 
       const turns = timeline.turns.map(turn => {
-        const fallbackReview = turn.review ? null : buildLocalFallbackReview(turn);
-        const baseFindings = (turn.review || fallbackReview)?.findings || turn.staticAnalysis?.findings || [];
-        const turnIgnores = turnIgnoresByTurn[turn.turnKey] || [];
         return {
-          ...turn, fallbackReview, ignoreState: applyIgnores(baseFindings, { turnIgnores, projectIgnores }),
+          ...withReviewIgnores(turn, turnIgnoresByTurn[turn.turnKey], projectIgnores),
           files: Array.isArray(turn.files) ? turn.files.map(({ snippets: _snippets, ...file }) => file) : [],
         };
       });
@@ -235,7 +233,7 @@ export function createTurnLensHandlers({
             const richTurn = updated.turns.find((t) => t.turnKey === turn.turnKey);
             // Only overwrite the active Artifact if this review belongs to the latest turn.
             if (richTurn && richTurn.turnKey === updated.latestTurnKey) {
-              syncTurnReviewArtifact({ conversationId, turn: richTurn, allTurns: updated.turns, env });
+              syncTurnReviewArtifact({ conversationId, workspaceRoot: updated.workspaceRoot, turn: richTurn, allTurns: updated.turns, env });
             }
           } catch {
             // Do not fail a saved BYOK review if Artifact sync cannot write.
@@ -330,25 +328,28 @@ export async function startStandaloneServer(options = {}) {
   const token = workspace ? randomUUID() : '';
   const runAudit = workspace ? (await import('../../scripts/codex-workspace-audit.mjs')).runCodexWorkspaceAudit : null;
   let auditing = false;
-  const preload = workspace ? `window.turnLensMcp = {
-    codex: true,
+  const preload = workspace ? `window.buildAuditFixPrompt = ${buildAuditFixPrompt};
+  window.turnLensMcp = {
+    codex: true, fixedWorkspace: true,
     conversationId: ${JSON.stringify(workspace.conversationId)},
     async timeline(etag) {
       const response = await fetch('/api/timeline?' + new URLSearchParams({ etag }), {
         headers: { 'X-VibeCraft-Token': location.hash.slice(1) },
       });
       if (!response.ok) throw new Error('无法读取项目改动。');
-      return response.json();
+      const data = await response.json();
+      this.workspaceRoot = data.workspaceRoot || this.workspaceRoot;
+      return data;
     },
-    async auditWorkspace(mode, text) {
+    async auditWorkspace(mode, text, { signal } = {}) {
       const response = await fetch('/api/workspace-audit', {
-        method: 'POST',
+        method: 'POST', signal,
         headers: { 'Content-Type': 'application/json', 'X-VibeCraft-Token': location.hash.slice(1) },
         body: JSON.stringify({ mode, text }),
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.message || result.error?.message || '无法完成代码审查。');
-      return result.report;
+      return { mode, text, status: 'done', report: result.report, history: [], staleStatus: 'unknown' };
     }
   };` : STANDALONE_PRELOAD;
   const server = createServer(async (req, res) => {
@@ -369,8 +370,10 @@ export async function startStandaloneServer(options = {}) {
         else if (auditing) writeHttpResult(res, errorResult(409, 'BUSY', '项目审查正在进行。'));
         else {
           auditing = true;
+          const controller = new AbortController();
+          res.once('close', () => { if (!res.writableEnded) controller.abort(); });
           try {
-            const report = await runAudit(workspace.workspaceRoot, parsed.data);
+            const report = await runAudit(workspace.workspaceRoot, parsed.data, undefined, { signal: controller.signal });
             writeHttpResult(res, { status: 200, body: { report } });
           } finally {
             auditing = false;

@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadCodexWorkspaceReview } from '../lib/codex-workspace-review.mjs';
-import { runCodexAuditIntoState } from './codex-workspace-audit.mjs';
+import { cancelCodexAudit, runCodexAuditIntoState } from './codex-workspace-audit.mjs';
 import { buildOverviewPayload, evaluateOverview } from './overview.mjs';
 import { buildOverviewExpression } from './overview-card.js';
 import { createOverviewUpdater } from './overview-updates.mjs';
@@ -42,8 +42,10 @@ try {
       }
       refreshAt = Date.now() + 6000;
     }
-    const update = { codex: true, canAudit: true, project: basename(root), workspace: state.workspace, ...updater.snapshot() };
+    const update = { codex: true, canAudit: true, titleOnly: true, muted: state.muted, project: basename(root), workspace: state.workspace, ...updater.snapshot() };
     const result = await evaluateOverview(endpoint, buildOverviewExpression(title, review, update));
+    if (result?.toggleMute) state.muted = !state.muted;
+    if (result?.cancelReview) cancelCodexAudit(state);
     if (result?.action) void updater.handle(result.action);
     if (result?.clearWorkspaceReview && !state.workspace?.busy) state.workspace = null;
     if (result?.reviewRequest && !state.workspace?.busy) {

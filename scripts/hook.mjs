@@ -80,6 +80,7 @@ function handleEvent(name, payload) {
         conversationId: payload.conversationId,
         artifactDirectoryPath: payload.artifactDirectoryPath,
         turn: currentTurn,
+        workspaceRoot: timeline.workspaceRoot,
         allTurns: timeline.turns,
       });
     }
@@ -119,6 +120,7 @@ function handleEvent(name, payload) {
         conversationId: payload.conversationId,
         artifactDirectoryPath: payload.artifactDirectoryPath,
         turn: richTurn,
+        workspaceRoot: timeline.workspaceRoot,
         allTurns: timeline.turns,
       });
     }

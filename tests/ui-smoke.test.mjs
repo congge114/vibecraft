@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runCodexWorkspaceAudit, runCodexAuditIntoState } from '../scripts/codex-workspace-audit.mjs';
@@ -83,6 +83,7 @@ test('Overview selects stable updates and only installs the checked tag and vers
   const manifest = version => JSON.stringify({ name: 'vibecraft', version });
   let observedCommit = otherCommit;
   let artifactVersion = '0.10.0';
+  let runtime = 'missing';
   let installs = 0;
   let refs = '';
   const command = async (name, args) => {
@@ -92,7 +93,16 @@ test('Overview selects stable updates and only installs the checked tag and vers
     }
     if (args[0] === 'clone') {
       assert.equal(args[args.indexOf('--branch') + 1], 'v0.10.0');
-      writeFileSync(join(args.at(-1), 'plugin.json'), manifest(artifactVersion));
+      const stage = args.at(-1);
+      writeFileSync(join(stage, 'plugin.json'), manifest(artifactVersion));
+      if (runtime !== 'missing') {
+        writeFileSync(join(stage, 'package.json'), manifest(artifactVersion));
+        for (const part of ['lib', 'scripts']) {
+          if (runtime === 'interrupted' && part === 'scripts') break;
+          cpSync(new URL('../' + part, import.meta.url), join(stage, part), { recursive: true });
+        }
+        if (runtime === 'incomplete') rmSync(join(stage, 'lib/codex-session.mjs'));
+      }
     } else if (args.includes('rev-parse')) {
       return { stdout: observedCommit };
     } else if (name === 'agy' && args[1] === 'install') {
@@ -122,7 +132,18 @@ test('Overview selects stable updates and only installs the checked tag and vers
     const codexTarget = mkdtempSync(join(tmpdir(), 'vibecraft-codex-upd-'));
     try {
       writeFileSync(join(codexTarget, 'plugin.json'), manifest('0.9.0'));
-      const codexRes = await installOverviewUpdate(release, { command, target: codexTarget, mode: 'codex-runtime' });
+      const update = () => installOverviewUpdate(release, { command, target: codexTarget, mode: 'codex-runtime' });
+      mkdirSync(join(codexTarget, 'scripts'));
+      const entry = join(codexTarget, 'scripts/codex-daily.mjs');
+      writeFileSync(entry, 'old');
+      for (runtime of ['missing', 'interrupted', 'incomplete']) {
+        await assert.rejects(update(), /ENOENT/);
+        assert.equal(readFileSync(entry, 'utf8'), 'old');
+        assert.equal(readFileSync(join(codexTarget, 'plugin.json'), 'utf8'), manifest('0.9.0'));
+      }
+      runtime = 'complete';
+      const codexRes = await update();
+      assert.notEqual(readFileSync(entry, 'utf8'), 'old');
       assert.match(codexRes, /已更新至 v0.10.0/);
       assert.equal(installs, 1, 'codex-runtime mode must not call agy install');
     } finally {
@@ -170,12 +191,12 @@ test('Overview workspace review validates paths, supports all 3 modes, and toler
     assert.match(prompts[0], /最终聊天回复中写出完整中文报告/);
 
     const withResult = result => async () => ({ stdout: JSON.stringify({ event: 'result', result }) });
-    assert.match(await reviewWorkspace(cwd, { mode: 'all' }, withResult({ status: 'SUCCESS', response: '  ' })), /最终聊天回复为空/);
-    assert.match(await reviewWorkspace(cwd, { mode: 'all' }, withResult({ status: 'ERROR', error: '服务不可用' })), /服务不可用/);
-    assert.match(await reviewWorkspace(cwd, { mode: 'all' }, async () => ({ stdout: '' })), /没有发送结束事件/);
+    await assert.rejects(reviewWorkspace(cwd, { mode: 'all' }, withResult({ status: 'SUCCESS', response: '  ' })), /最终聊天回复为空/);
+    await assert.rejects(reviewWorkspace(cwd, { mode: 'all' }, withResult({ status: 'ERROR', error: '服务不可用' })), /服务不可用/);
+    await assert.rejects(reviewWorkspace(cwd, { mode: 'all' }, async () => ({ stdout: '' })), /没有发送结束事件/);
 
-    assert.match(await reviewWorkspace(cwd, { mode: 'all' }, withResult({
-      status: 'SUCCESS', response: '', denied_actions: [{ action: 'mcp', display_name: '批量搜索' }],
+    await assert.rejects(reviewWorkspace(cwd, { mode: 'all' }, withResult({
+      status: 'SUCCESS', response: '部分报告', denied_actions: [{ action: 'mcp', display_name: '批量搜索' }],
     })), /工具权限请求被拒绝.*批量搜索/);
 
     const enoentCommand = async () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); };
@@ -592,4 +613,27 @@ test('overview audit staleness detects file edits after audit starts', async () 
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
+});
+
+test('fixed Codex preview resolves its workspace and exposes a completed audit job', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'vc-preview-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  execFileSync('git', ['init', '-q'], { cwd });
+  const server = await startStandaloneServer({ codexWorkspace: cwd, port: 0 });
+  t.after(() => server.close());
+  const url = new URL(server.previewUrl);
+  const preload = await (await fetch(new URL('/preload.js', url))).text();
+  const window = {};
+  const request = (path, options) => path === '/api/workspace-audit'
+    ? Response.json({ report: '审查完成' }) : fetch(new URL(path, url), options);
+  Function('window', 'location', 'fetch', preload)(window, url, request);
+  const bridge = window.turnLensMcp;
+  assert.ok(bridge.fixedWorkspace);
+  const data = await bridge.timeline('');
+  assert.ok(bridge.workspaceRoot);
+  assert.equal(bridge.workspaceRoot, data.workspaceRoot);
+  const job = await bridge.auditWorkspace('all', '');
+  assert.equal(job.status, 'done');
+  assert.equal(job.report, '审查完成');
+  assert.match(window.buildAuditFixPrompt(job.report, job), /待核实修复指令/);
 });

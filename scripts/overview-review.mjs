@@ -10,8 +10,8 @@ const MAX_BUFFER_BYTES = 4 * 1024 * 1024;
 function resolveAgyBinary() {
   if (process.platform !== 'win32') return 'agy';
   const dirs = String(process.env.PATH || '').split(delimiter).filter(Boolean);
-  for (const dir of dirs) {
-    for (const candidate of ['agy.exe', 'agy.cmd', 'agy.bat']) {
+  for (const candidate of ['agy.exe', 'agy.cmd', 'agy.bat']) {
+    for (const dir of dirs) {
       const full = join(dir, candidate);
       if (existsSync(full)) return full;
     }
@@ -80,12 +80,20 @@ function drainStreamLines(buffer, accept) {
 function runAgyStreaming(args, cwd, timeoutMs = AGY_TIMEOUT_MS, { signal, onStage } = {}) {
   return new Promise((resolvePromise, reject) => {
     const bin = resolveAgyBinary();
-    const child = spawn(bin, args, {
+    const batch = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(bin);
+    // Batch wrappers receive only fixed flags. Keep the complete prompt off the command line.
+    const child = spawn(batch ? process.env.ComSpec || 'cmd.exe' : bin,
+      batch ? ['/d', '/v:off', '/s', '/c', '""%VIBECRAFT_AGY_BIN%" ' + args.slice(0, -1).join(' ') + '"'] : args, {
       cwd,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [batch ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       windowsHide: true,
-      shell: process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(bin),
+      shell: false,
+      ...(batch && { windowsVerbatimArguments: true, env: { ...process.env, VIBECRAFT_AGY_BIN: bin } }),
     });
+    if (batch) {
+      child.stdin.on('error', error => { if (error.code !== 'EPIPE') reject(error); });
+      child.stdin.end(args.at(-1) + '\n');
+    }
     let buffer = '';
     const reader = streamReader(onStage);
     let stderrTail = '';
@@ -119,23 +127,22 @@ function runAgyStreaming(args, cwd, timeoutMs = AGY_TIMEOUT_MS, { signal, onStag
 }
 
 function formatReviewResult(result) {
-  if (!result) return 'AGY 没有发送结束事件，请重试。';
-  if (result.status === 'SUCCESS' && result.response?.trim()) return result.response.trim();
+  if (!result) throw new Error('AGY 没有发送结束事件，请重试。');
   if (Array.isArray(result.denied_actions) && result.denied_actions.length) {
     const names = result.denied_actions.map(a => a?.display_name || a?.action).filter(Boolean).join('、');
-    return `AGY 工具权限请求被拒绝：${names || '未知工具'}。`;
+    throw new Error(`AGY 工具权限请求被拒绝：${names || '未知工具'}。`);
   }
-  if (result.status !== 'SUCCESS' && result.error) return `AGY 审查失败：${result.error}`;
-  if (result.status === 'SUCCESS') return 'AGY 最终聊天回复为空，请重试。';
-  return 'AGY 未返回完整的审查结果，请重试。';
+  if (result.status !== 'SUCCESS') throw new Error(result.error ? 'AGY 审查失败：' + result.error : 'AGY 未返回完整的审查结果，请重试。');
+  if (typeof result.response !== 'string' || !result.response.trim()) throw new Error('AGY 最终聊天回复为空，请重试。');
+  return result.response.trim();
 }
 
 export async function reviewWorkspace(root, request, command, { signal, onStage } = {}) {
   const { cwd, task } = await describeWorkspaceReview(root, request);
   const prompt = '只读分析当前项目，不修改文件，不要生成实施计划，无需调用 MCP 或终端命令，直接在最终聊天回复中写出完整中文报告。用中文简洁回答，分为「### 结论」「### 关键问题」「### 修复建议」，用短列表呈现，引用实际文件:行号。' + task;
   const args = ['--mode', 'plan', '--output-format', 'stream-json', '--print-timeout', '600s', '--print', prompt];
+  let result;
   try {
-    let result;
     if (typeof command === 'function') {
       const { stdout } = await command('agy', args, { cwd, signal, timeout: AGY_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 });
       const reader = streamReader(onStage);
@@ -144,10 +151,10 @@ export async function reviewWorkspace(root, request, command, { signal, onStage 
     } else {
       result = await runAgyStreaming(args, cwd, AGY_TIMEOUT_MS, { signal, onStage });
     }
-    return formatReviewResult(result);
   } catch (error) {
     if (error.code === 'ENOENT') throw new Error('无法启动 agy，请检查 CLI 安装和项目目录。');
     if (error.code === 'ETIMEDOUT' || error.code === 'ABORT_ERR') throw error;
     throw new Error('AGY 审查失败：' + (error.stderr?.trim().slice(-500) || '请检查 AGY 登录状态，或缩小范围后重试。'));
   }
+  return formatReviewResult(result);
 }

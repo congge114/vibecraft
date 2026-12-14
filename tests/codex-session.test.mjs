@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { identifySession, sessionTimeline } from '../lib/codex-session.mjs';
@@ -147,8 +147,14 @@ test('fingerprints capture repeated edits to dirty files and report unknown outs
   git('add', '.');
   git('commit', '-qm', 'initial');
   await writeFile(file, 'dirty');
+  await utimes(file, 1700000000, 1700000000);
   const first = await fp();
   assert.equal(evaluateStaleStatus(first, await fp()), 'fresh');
+  await writeFile(file, 'other');
+  await utimes(file, 1700000000, 1700000000);
+  assert.equal(evaluateStaleStatus(first, await fp()), 'stale');
+  await writeFile(file, 'x'.repeat(8 * 1024 * 1024 + 1));
+  assert.equal(evaluateStaleStatus(first, await fp()), 'unknown');
   await writeFile(file, 'dirty again');
   assert.equal(evaluateStaleStatus(first, await fp()), 'stale');
 });
@@ -228,4 +234,51 @@ test('manual baseline compares dirty content across HEAD movement without changi
   assert.ok(turn.staticAnalysis.findings.some(f => f.ruleId === 'leftover-debugger'));
   assert.equal((await loadBaselineDiffReview(baseline, review.etag)).unchanged, true);
   assert.deepEqual(await snapshot(), before);
+});
+
+test('unsampled files survive a snapshot restart and confirmed deletion is still detected', async t => {
+  const { cwd, load, base } = await fixture(t);
+  const session = await load({ type: 'task_started', turn_id: 'one' });
+  const file = join(cwd, 'main.js');
+  const state = {};
+  await writeFile(file, 'old');
+  await sessionTimeline(session, state, base);
+  await writeFile(file, 'x'.repeat(128 * 1024 + 1));
+  assert.equal((await sessionTimeline(session, state, base)).turns[0].turnKey, 'snapshot');
+  const restarted = {};
+  await sessionTimeline(session, restarted, base);
+  await writeFile(file, 'new');
+  const read = async () => (await sessionTimeline(session, restarted, base)).turns.at(-1).files[0];
+  assert.equal((await read()).action, 'edit');
+  await rm(file);
+  assert.equal((await read()).action, 'delete');
+});
+
+test('recorded hunks preserve each change and map findings to file lines', async t => {
+  const { cwd, load } = await fixture(t);
+  const patch = unified_diff => ({ type: 'patch_apply_end', turn_id: 'one', success: true,
+    changes: { 'main.js': { type: 'update', unified_diff } } });
+  const session = await load(patch('@@ -20,1 +20,2 @@\n const ok = 1;\n+debugger;'),
+    patch('@@ -84 +85 @@\n-old\n+// TODO: finish'));
+  const turn = (await sessionTimeline(session, {})).turns[0];
+  assert.equal(turn.totalAdded, 2);
+  assert.equal(turn.totalRemoved, 1);
+  assert.match(turn.files[0].diffPreview, /debugger;[\s\S]*TODO/);
+  assert.deepEqual(turn.staticAnalysis.findings.map(f => f.lines).sort(), ['21', '85']);
+});
+
+test('adjacent commits in one turn report the net diff from the first parent', async t => {
+  const { cwd, load } = await fixture(t);
+  const git = initAuditRepo(cwd);
+  const events = [];
+  for (const content of ['first\nold\n', 'first\nnew\n']) {
+    await writeFile(join(cwd, 'x.js'), content);
+    git('add', '.');
+    events.push({ type: 'exec_command_end', turn_id: 'one', exit_code: 0, command: 'git commit',
+      aggregated_output: git('commit', '-m', 'change') });
+  }
+  const turn = (await sessionTimeline(await load(...events), {})).turns[0];
+  assert.equal(turn.totalAdded, 2);
+  assert.equal(turn.totalRemoved, 0);
+  assert.match(turn.files[0].diffPreview, /\+first\n\+new/);
 });
